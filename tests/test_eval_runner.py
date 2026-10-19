@@ -235,3 +235,31 @@ def test_cancel_aborts_inflight_task_and_finalizes_run(client, runner_server, mo
     detail = client.get(f"/api/eval/runs/{run_id}").json()
     assert detail["run"]["status"] == "cancelled"
     assert client.get("/api/eval/status").json() == []
+
+
+# ── Judge gating ───────────────────────────────────────────
+
+def test_judge_task_skipped_when_no_judge_configured(client, runner_server):
+    from app import eval_runner
+
+    ep, suite = _setup(client, runner_server, [{
+        "name": "JudgeTask", "grader": "llm_judge",
+        "expected": {"reference": "x", "scale": 5}, "rubric": "r",
+    }])
+
+    events = []
+
+    async def run():
+        async for kind, payload in eval_runner._execute_eval(
+            suite_id=suite["id"], endpoint=ep, model="fake-model",
+            repeats=1, temperature=0.0, max_tokens=64,
+            weight_profile="equal", judge_endpoint=None, judge_model="",
+        ):
+            events.append((kind, payload))
+
+    asyncio.run(run())
+    results = [p for k, p in events if k == "task_result"]
+    assert results[0]["error"] == "judge_unavailable"
+    complete = [p for k, p in events if k == "complete"][0]
+    assert complete["aggregate"]["tasks_skipped"] == 1
+    assert complete["aggregate"]["tasks_graded"] == 0

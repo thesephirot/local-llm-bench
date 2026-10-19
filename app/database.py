@@ -155,6 +155,48 @@ STARTER_V1 = {
     "tasks": STARTER_V1_TASKS,
 }
 
+JUDGE_BLUEPRINT_V1 = {
+    "key": "judge-blueprint-v1",
+    "name": "Judge Blueprint",
+    "description": (
+        "One llm_judge task demonstrating rubric-based grading. Run it with the "
+        "same endpoint/model as candidate and judge to smoke-test self-judging, "
+        "or use a separate judge model for an independent score."
+    ),
+    "version": 1,
+    "weights_profile": "equal",
+    "weights": DEFAULT_WEIGHTS,
+    "tasks": [
+        {
+            "name": "Explain Rayleigh scattering",
+            "category": "knowledge",
+            "grader": "llm_judge",
+            "prompt": "Explain in 3-5 sentences why the sky appears blue. Be scientifically accurate.",
+            "rubric": (
+                "Must mention Rayleigh scattering. Must state that shorter wavelengths "
+                "scatter more strongly than longer wavelengths (roughly 1/lambda^4). "
+                "Must connect this to blue light dominating the scattered sky. "
+                "Penalize vague answers that only say 'because of the atmosphere'."
+            ),
+            "expected": {
+                "reference": (
+                    "Sunlight passing through the atmosphere is scattered by air "
+                    "molecules. Rayleigh scattering is strongly wavelength-dependent "
+                    "(roughly 1/lambda^4), so shorter blue wavelengths scatter much "
+                    "more than longer red wavelengths. This scattered blue light "
+                    "reaches the observer from all directions, making the sky appear "
+                    "blue; violet is largely absorbed in the upper atmosphere and the "
+                    "human eye is less sensitive to it."
+                ),
+                "scale": 5,
+            },
+            "weight": 1.0,
+            "max_score": 1.0,
+            "timeout_s": 120,
+        },
+    ],
+}
+
 
 def init_db() -> None:
     with get_conn() as conn:
@@ -319,6 +361,7 @@ def init_db() -> None:
             ("presets", "steps", "TEXT NOT NULL DEFAULT '[]'"),
             ("results", "steps", "TEXT NOT NULL DEFAULT '[]'"),
             ("results", "source", "TEXT NOT NULL DEFAULT 'manual'"),
+            ("endpoints", "is_judge", "INTEGER NOT NULL DEFAULT 0"),
         ]:
             try:
                 conn.execute(f"ALTER TABLE {col_def[0]} ADD COLUMN {col_def[1]} {col_def[2]}")
@@ -369,22 +412,23 @@ def init_db() -> None:
                 )
             conn.commit()
 
-        # Seed the quality evaluation suite (idempotent by suite key)
+        # Seed the quality evaluation suites (idempotent by suite key)
         _seed_starter_v1(conn)
+        _seed_judge_blueprint(conn)
 
 
-def _seed_starter_v1(conn) -> None:
-    """Insert the starter-v1 eval suite once. Never overwrites user edits."""
-    row = conn.execute("SELECT id FROM eval_suites WHERE key=?", (STARTER_V1["key"],)).fetchone()
+def _insert_seed_suite(conn, spec: dict) -> None:
+    """Insert a seeded eval suite once. Never overwrites user edits."""
+    row = conn.execute("SELECT id FROM eval_suites WHERE key=?", (spec["key"],)).fetchone()
     if row is not None:
         return
     suite = EvalSuite(
-        key=STARTER_V1["key"],
-        name=STARTER_V1["name"],
-        description=STARTER_V1["description"],
-        version=STARTER_V1["version"],
-        weights_profile=STARTER_V1["weights_profile"],
-        weights=STARTER_V1["weights"],
+        key=spec["key"],
+        name=spec["name"],
+        description=spec["description"],
+        version=spec["version"],
+        weights_profile=spec["weights_profile"],
+        weights=spec["weights"],
         created_at=datetime.datetime.now().isoformat(),
     )
     conn.execute(
@@ -393,20 +437,21 @@ def _seed_starter_v1(conn) -> None:
         (suite.id, suite.key, suite.name, suite.description, suite.version,
          suite.weights_profile, json.dumps(suite.weights), suite.created_at),
     )
-    for spec in STARTER_V1["tasks"]:
+    for task_spec in spec["tasks"]:
         task = EvalTask(
             suite_id=suite.id,
-            name=spec["name"],
-            prompt=spec["prompt"],
-            steps=[spec["prompt"]],
-            category=spec["category"],
-            grader=spec["grader"],
-            expected=spec.get("expected", {}),
-            weight=spec.get("weight", 1.0),
-            max_score=spec.get("max_score", 1.0),
-            timeout_s=spec.get("timeout_s", 120),
-            requires_docker=spec.get("requires_docker", False),
-            enabled=True,
+            name=task_spec["name"],
+            prompt=task_spec["prompt"],
+            steps=task_spec.get("steps") or [task_spec["prompt"]],
+            category=task_spec["category"],
+            grader=task_spec["grader"],
+            expected=task_spec.get("expected", {}),
+            rubric=task_spec.get("rubric", ""),
+            weight=task_spec.get("weight", 1.0),
+            max_score=task_spec.get("max_score", 1.0),
+            timeout_s=task_spec.get("timeout_s", 120),
+            requires_docker=task_spec.get("requires_docker", False),
+            enabled=task_spec.get("enabled", True),
         )
         conn.execute(
             "INSERT INTO eval_tasks (id, suite_id, name, prompt, steps, category, grader, expected, "
@@ -418,6 +463,14 @@ def _seed_starter_v1(conn) -> None:
              1 if task.requires_docker else 0, 1 if task.enabled else 0),
         )
     conn.commit()
+
+
+def _seed_starter_v1(conn) -> None:
+    _insert_seed_suite(conn, STARTER_V1)
+
+
+def _seed_judge_blueprint(conn) -> None:
+    _insert_seed_suite(conn, JUDGE_BLUEPRINT_V1)
 
 
 @contextmanager
@@ -437,11 +490,19 @@ async def _db_sync(func, *args):
 
 # ── Endpoints ──────────────────────────────────────────────
 
+def _row_to_endpoint(row) -> EndpointConfig:
+    d = dict(row)
+    d["is_judge"] = bool(d.get("is_judge", 0))
+    return EndpointConfig(**d)
+
+
 def save_endpoint(ep: EndpointConfig) -> EndpointConfig:
     with get_conn() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO endpoints (id, name, base_url, api_key, extra_headers) VALUES (?,?,?,?,?)",
-            (ep.id, ep.name, ep.base_url, ep.api_key, ep.extra_headers),
+            "INSERT OR REPLACE INTO endpoints "
+            "(id, name, base_url, api_key, extra_headers, is_judge) VALUES (?,?,?,?,?,?)",
+            (ep.id, ep.name, ep.base_url, ep.api_key, ep.extra_headers,
+             1 if ep.is_judge else 0),
         )
         conn.commit()
     return ep
@@ -450,7 +511,15 @@ def save_endpoint(ep: EndpointConfig) -> EndpointConfig:
 def list_endpoints() -> List[EndpointConfig]:
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM endpoints ORDER BY rowid DESC").fetchall()
-    return [EndpointConfig(**dict(r)) for r in rows]
+    return [_row_to_endpoint(r) for r in rows]
+
+
+def list_judge_endpoints() -> List[EndpointConfig]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM endpoints WHERE is_judge = 1 ORDER BY rowid DESC"
+        ).fetchall()
+    return [_row_to_endpoint(r) for r in rows]
 
 
 def get_endpoint(ep_id: str) -> EndpointConfig | None:
@@ -458,7 +527,7 @@ def get_endpoint(ep_id: str) -> EndpointConfig | None:
         row = conn.execute("SELECT * FROM endpoints WHERE id=?", (ep_id,)).fetchone()
     if row is None:
         return None
-    return EndpointConfig(**dict(row))
+    return _row_to_endpoint(row)
 
 
 def delete_endpoint(ep_id: str) -> None:

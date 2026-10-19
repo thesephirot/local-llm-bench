@@ -25,7 +25,7 @@ from .models import (
 )
 from . import database as db
 from . import eval_runner
-from .graders import GRADERS
+from .graders import SUPPORTED_GRADERS
 
 _db_sync = db._db_sync  # re-export for use in SSE generator
 db.init_db()
@@ -49,6 +49,7 @@ class EndpointCreate(BaseModel):
     base_url: str
     api_key: str = ""
     extra_headers: str = "{}"
+    is_judge: bool = False
 
 
 class EndpointUpdate(BaseModel):
@@ -57,6 +58,7 @@ class EndpointUpdate(BaseModel):
     base_url: str
     api_key: str = ""
     extra_headers: str = "{}"
+    is_judge: bool = False
 
 
 class BenchmarkRun(BaseModel):
@@ -681,14 +683,16 @@ async def get_endpoints():
 @app.post("/api/endpoints")
 async def create_endpoint(data: EndpointCreate):
     ep = EndpointConfig(name=data.name, base_url=data.base_url.rstrip("/"),
-                        api_key=data.api_key, extra_headers=data.extra_headers)
+                        api_key=data.api_key, extra_headers=data.extra_headers,
+                        is_judge=data.is_judge)
     return db.save_endpoint(ep)
 
 
 @app.put("/api/endpoints/{ep_id}")
 async def update_endpoint(ep_id: str, data: EndpointUpdate):
     ep = EndpointConfig(id=data.id, name=data.name, base_url=data.base_url.rstrip("/"),
-                        api_key=data.api_key, extra_headers=data.extra_headers)
+                        api_key=data.api_key, extra_headers=data.extra_headers,
+                        is_judge=data.is_judge)
     return db.save_endpoint(ep)
 
 
@@ -1007,7 +1011,7 @@ def _normalize_task_payload(data) -> tuple[list[str], str]:
         steps = [data.prompt.strip()]
     if not steps:
         raise HTTPException(400, "Task must have at least one prompt step")
-    if data.grader not in GRADERS:
+    if data.grader not in SUPPORTED_GRADERS:
         raise HTTPException(400, f"Unknown or unimplemented grader: {data.grader}")
     return steps, steps[0]
 
@@ -1024,10 +1028,13 @@ async def eval_capabilities():
     docker_ok = await asyncio.to_thread(eval_runner.docker_available)
     return {
         "docker_available": docker_ok,
-        "graders": sorted(GRADERS.keys()),
+        "graders": sorted(SUPPORTED_GRADERS),
         "weight_profiles": list(db.DEFAULT_WEIGHTS.keys()),
-        "judge_endpoints": [],  # Phase 2
-        "phases": {"judge": False, "code_execution": False},  # Phase 3
+        "judge_endpoints": [
+            {"id": ep.id, "name": ep.name, "base_url": ep.base_url}
+            for ep in db.list_judge_endpoints()
+        ],
+        "phases": {"judge": True, "code_execution": False},  # code execution: Phase 3
     }
 
 
@@ -1164,6 +1171,18 @@ async def run_eval(data: EvalRunRequest, stream: bool = Query(default=False)):
     if data.weight_profile not in profiles:
         raise HTTPException(400, f"Unknown weight profile: {data.weight_profile}")
 
+    needs_judge = any(t.grader == "llm_judge" for t in tasks)
+    judge_endpoint = None
+    if needs_judge:
+        if not data.judge_endpoint_id or not data.judge_model:
+            raise HTTPException(
+                400,
+                "Judge endpoint and judge model are required for llm_judge tasks",
+            )
+        judge_endpoint = db.get_endpoint(data.judge_endpoint_id)
+        if not judge_endpoint:
+            raise HTTPException(404, "Judge endpoint not found")
+
     kwargs = dict(
         suite_id=suite.id,
         endpoint=endpoint,
@@ -1172,6 +1191,8 @@ async def run_eval(data: EvalRunRequest, stream: bool = Query(default=False)):
         temperature=data.temperature,
         max_tokens=data.max_tokens,
         weight_profile=data.weight_profile,
+        judge_endpoint=judge_endpoint,
+        judge_model=data.judge_model if needs_judge else "",
     )
 
     if stream:
@@ -1254,6 +1275,7 @@ async def eval_leaderboard(
     suite_id: str,
     weight_profile: str | None = None,
     suite_version: int | None = None,
+    judge_model: str | None = None,
 ):
     suite = db.get_eval_suite(suite_id)
     if not suite:
@@ -1261,11 +1283,14 @@ async def eval_leaderboard(
     profile = weight_profile or suite.weights_profile
     version = suite_version if suite_version is not None else suite.version
     entries = db.get_eval_leaderboard(suite.id, profile, version)
+    if judge_model is not None:
+        entries = [e for e in entries if e["judge_model"] == judge_model]
     return {
         "suite_id": suite.id,
         "suite_key": suite.key,
         "suite_version": version,
         "weight_profile": profile,
+        "judge_model": judge_model,
         "entries": entries,
     }
 

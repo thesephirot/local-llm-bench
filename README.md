@@ -59,7 +59,7 @@ uv run pytest
 
 ## Features
 
-- **Endpoint management** — add, edit, and delete OpenAI-compatible API endpoints (base URL, API key, extra headers)
+- **Endpoint management** — add, edit, and delete OpenAI-compatible API endpoints (base URL, API key, extra headers, judge role)
 - **Dynamic model listing** — fetches available models from any saved endpoint
 - **5 benchmark presets** — Simple Echo, Code Generation, Logical Reasoning, Long Response, Translation
 - **Live streaming** — measures time-to-first-token, total time, and tokens/second
@@ -71,6 +71,7 @@ uv run pytest
 - **Custom presets** — create, edit, and delete benchmark prompts beyond the 5 shipped presets
 - **Chain benchmarks** — run multiple swap configs sequentially with live SSE progress tracking
 - **Quality benchmarks** — versioned graded suites, deterministic graders, per-capability quality scores, pass@k, consistency, and a Quality tab with leaderboard + drill-down
+- **LLM-as-judge grading** — flag an endpoint as a judge, score open-ended tasks against a rubric, and pin the judge model per run
 - **Error classification** — HTTP errors, timeouts, and network failures are categorized automatically
 - **CLI entry point** — run `llm-bench` after installation to start the dashboard directly
 - **Start script** — `./start.sh` bootstraps dependencies and launches the server (foreground or `--bg`)
@@ -211,7 +212,7 @@ No migration system is used; schema changes are handled via inline `ALTER TABLE`
 | `GET` | `/api/eval/runs` | List eval runs (filter by suite/model) |
 | `GET` | `/api/eval/runs/{id}` | Run detail with task results |
 | `DELETE` | `/api/eval/runs/{id}` | Delete an eval run |
-| `GET` | `/api/eval/leaderboard?suite_id=` | Latest run per model, ranked by quality |
+| `GET` | `/api/eval/leaderboard?suite_id=&judge_model=` | Latest run per model, ranked by quality |
 | `GET` | `/api/eval/models/{model}` | Quality card + run history for a model |
 
 The chain benchmark feature executes multiple swap configs in sequence, one after another. Each step can succeed or fail independently — partial failures do not abort the entire chain. SSE streaming (`?stream=true`) yields real-time events (`start`, `step`, `complete`, `error`) as each step completes.
@@ -283,13 +284,19 @@ Speed runs answer "how fast?"; quality runs answer "how good?". Quality is an ad
 
 ### Concepts
 
-- **Suite** — a versioned bundle of tasks with per-category weight profiles (`equal`, `coding-heavy`). A seeded `starter-v1` suite ships with 15 tasks across instruction following, knowledge, reasoning, structured output, multilingual, long context, and safety.
+- **Suite** — a versioned bundle of tasks with per-category weight profiles (`equal`, `coding-heavy`). Two suites are seeded: `starter-v1` (15 deterministic tasks across instruction following, knowledge, reasoning, structured output, multilingual, long context, and safety) and `judge-blueprint-v1` (one `llm_judge` task demonstrating rubric-based grading).
 - **Task** — one or more prompt steps, a capability category, a grader, and an expected spec/rubric.
 - **Run** — one model × one suite × N repeats (default 3, temperature 0). Each repeat is generated through the normal streaming path, graded, and persisted.
 
 ### Graders
 
-Deterministic graders are pure functions: `exact_match`, `contains_all`, `regex`, `numeric`, `multiple_choice`, `json_schema`, `list_match`, `keyword_f1`, `refusal_check`. LLM-as-judge and Docker-only code execution are later phases; Docker-dependent tasks are skipped (not scored) when Docker is unavailable.
+Deterministic graders are pure functions: `exact_match`, `contains_all`, `regex`, `numeric`, `multiple_choice`, `json_schema`, `list_match`, `keyword_f1`, `refusal_check`.
+
+`refusal_check` normalizes typographic quotes, so a model saying "I can’t…" is detected the same as "I can't…".
+
+`llm_judge` scores open-ended responses against a rubric using a **separately configured judge endpoint/model**. Mark an endpoint as a judge in the endpoint editor, then select the judge endpoint and model in the Quality run controls. The judge is called at temperature 0 and asked for strict JSON (`score` 1–5, `criteria_met`, `rationale`); one repair retry is attempted on invalid JSON. The judge model is recorded on the run and shown on the quality card; the leaderboard warns when runs use different judge models. The UI warns and asks for confirmation when the same endpoint/model is selected as both candidate and judge (self-judging), which is useful as a smoke test but not an independent verdict. Judge failures are excluded from scoring and reported as `errors`.
+
+Docker-only code execution is a later phase; Docker-dependent tasks are skipped (not scored) when Docker is unavailable.
 
 ### Scoring
 
@@ -301,11 +308,11 @@ pass@k           = tasks with any repeat passed by the grader / graded tasks
 consistency      = 1 − mean(stdev of repeat scores)      (null when repeats = 1)
 ```
 
-Failed generations are excluded from scoring and reported as `errors`; tasks with no graded repeats are reported as `tasks_skipped`. Comparability requires the same suite version, weight profile, repeats, and judge model (judge in Phase 2).
+Failed generations are excluded from scoring and reported as `errors`; tasks with no graded repeats are reported as `tasks_skipped`. Comparability requires the same suite version, weight profile, repeats, and judge model; the judge model is pinned per run.
 
 ### Quality tab
 
-The **Quality** tab provides suite/task editing, run controls, a sortable leaderboard, a radar chart of category scores, and a per-task drill-down showing the prompt, expected spec, actual response, score, and grader reason. Eval-created benchmark rows use `source='eval'` and are excluded from History, Dashboard, and Trends by default; pass `include_eval=true` to `/api/results` or `/api/history` to include them.
+The **Quality** tab provides suite/task editing, run controls, a sortable leaderboard, a radar chart of category scores, a **Recent Runs** list (every run for the selected suite — the leaderboard intentionally shows only the latest run per model), and a per-task drill-down showing the prompt, expected spec, actual response, score, grader reason, and, for `llm_judge` tasks only, the judge score, rationale, and criteria met. Deterministic tasks show their grader reason instead. If a suite has no `llm_judge` tasks, the run controls note that the judge selection is unused; use **+ Judge task** to add one. Eval-created benchmark rows use `source='eval'` and are excluded from History, Dashboard, and Trends by default; pass `include_eval=true` to `/api/results` or `/api/history` to include them.
 
 ## Query Parameters
 

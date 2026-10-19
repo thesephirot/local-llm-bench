@@ -117,6 +117,7 @@ canvas[id^="chart"]{width:100%!important;height:220px!important;max-height:220px
       <div><label class="block text-xs text-gray-400 mb-1">Base URL</label><input id="epUrl" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500" placeholder="http://localhost:8080"></div>
       <div><label class="block text-xs text-gray-400 mb-1">API Key</label><input id="epKey" type="password" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500" placeholder="sk-..."></div>
       <div><label class="block text-xs text-gray-400 mb-1">Extra Headers (JSON)</label><input id="epHeaders" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500" placeholder='{"X-Custom":"value"}'></div>
+      <label class="flex items-center gap-2 text-xs text-gray-400"><input id="epIsJudge" type="checkbox" class="rounded bg-surface border-surface-400 text-cyan-500 focus:ring-cyan-500"> Use as judge endpoint (LLM-as-judge)</label>
     </div>
     <div class="flex justify-end gap-2 mt-5">
       <button onclick="closeModal('endpointModal')" class="px-4 py-2 text-sm text-gray-400 hover:text-gray-200 rounded-lg">Cancel</button>
@@ -275,6 +276,6 @@ canvas[id^="chart"]{width:100%!important;height:220px!important;max-height:220px
   });
 })();
 </script>
-<script src="/static/app.js?v=8"></script>
+<script src="/static/app.js?v=11"></script>
 </body>
 </html>

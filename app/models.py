@@ -15,6 +15,7 @@ class EndpointConfig:
     base_url: str = ""
     api_key: str = ""
     extra_headers: str = "{}"  # JSON string
+    is_judge: bool = False      # usable as the LLM-as-judge endpoint
 
 
 @dataclass

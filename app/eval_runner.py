@@ -21,6 +21,7 @@ from dataclasses import asdict
 
 from . import database as db
 from .graders import PASS_THRESHOLD, GradeContext, grade
+from .judge import JudgeClient, JudgeError
 from .models import EvalRun, EvalTask, EvalTaskResult
 
 logger = logging.getLogger(__name__)
@@ -153,6 +154,8 @@ async def _execute_eval(
     temperature: float = 0.0,
     max_tokens: int = 2048,
     weight_profile: str = "equal",
+    judge_endpoint=None,
+    judge_model: str = "",
 ):
     """Async generator yielding ("start"|"task_start"|"task_result"|"complete"|"error", payload)."""
     suite = await db._db_sync(db.get_eval_suite, suite_id)
@@ -163,6 +166,10 @@ async def _execute_eval(
     tasks = [t for t in await db._db_sync(db.list_eval_tasks, suite_id) if t.enabled]
     docker_ok = await asyncio.to_thread(docker_available)
     ctx = GradeContext(docker_available=docker_ok)
+    judge_client = (
+        JudgeClient(judge_endpoint, judge_model)
+        if judge_endpoint is not None and judge_model else None
+    )
 
     run = EvalRun(
         suite_id=suite.id,
@@ -175,6 +182,8 @@ async def _execute_eval(
         temperature=temperature,
         max_tokens=max_tokens,
         weight_profile=weight_profile,
+        judge_endpoint_id=judge_endpoint.id if judge_endpoint else "",
+        judge_model=judge_model,
         status="running",
         started_at=datetime.datetime.now().isoformat(),
     )
@@ -220,6 +229,17 @@ async def _execute_eval(
                 tr = EvalTaskResult(
                     eval_run_id=run.id, task_id=task.id, repeat_index=0,
                     error="docker_unavailable", execution_backend="none",
+                )
+                await db._db_sync(db.save_eval_task_result, tr)
+                results.append(tr)
+                yield ("task_result", _task_result_dict(tr, task))
+                continue
+
+            needs_judge = task.grader == "llm_judge"
+            if needs_judge and judge_client is None:
+                tr = EvalTaskResult(
+                    eval_run_id=run.id, task_id=task.id, repeat_index=0,
+                    error="judge_unavailable", execution_backend="judge",
                 )
                 await db._db_sync(db.save_eval_task_result, tr)
                 results.append(tr)
@@ -311,7 +331,11 @@ async def _execute_eval(
                         if br.time_to_first_token_ms:
                             ttft_values.append(float(br.time_to_first_token_ms))
                         try:
-                            gr = grade(task, br.response, ctx)
+                            if needs_judge:
+                                tr.execution_backend = "judge"
+                                gr = await judge_client.grade(task, br.response)
+                            else:
+                                gr = grade(task, br.response, ctx)
                             tr.score = gr.score
                             tr.max_score = gr.max_score
                             tr.passed = gr.passed
@@ -319,6 +343,9 @@ async def _execute_eval(
                             tr.normalized_score = (
                                 gr.score / gr.max_score if gr.max_score else 0.0
                             )
+                        except JudgeError as e:
+                            tr.execution_backend = "judge"
+                            tr.error = f"judge_error: {e}"
                         except Exception as e:
                             logger.exception("Grader failed for task %s", task.id)
                             tr.error = f"grader_error: {type(e).__name__}: {e}"

@@ -1,7 +1,7 @@
 // LLM Benchmark Dashboard
 let presets={},running=false,sortCol='created_at',sortDir='desc',allResults=[],chartInstances={},allChainConfigs=[],compareSelected=[],chainSelected=new Set(),chainCfgSelected=[];
 let presetSteps=[];  // steps editor state
-let evalSuites=[],evalCaps=null,evalTasks=[],evalTaskSteps=[''],evalRadar=null,evalRunning=false;
+let evalSuites=[],evalCaps=null,evalTasks=[],evalRuns=[],evalTaskSteps=[''],evalRadar=null,evalRunning=false;
 const $=s=>document.getElementById(s);
 const esc=s=>{const d=document.createElement('div');d.textContent=s;return d.innerHTML};
 const fmt=d=>d?new Date(d).toLocaleString():'—';
@@ -103,16 +103,16 @@ async function loadEndpoints(){
   const eps=await api('/api/endpoints'),list=$('endpointList'),sel=$('selEndpoint');list.innerHTML='';sel.innerHTML='<option value="">— endpoint —</option>';
   for(const ep of eps){
     const div=document.createElement('div');div.className='group flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm hover:bg-surface-300 cursor-pointer';
-    div.innerHTML=`<span class="flex-1 truncate" onclick="selEndpoint('${ep.id}')">${esc(ep.name)}</span><button onclick="editEndpoint('${ep.id}')" class="hidden group-hover:inline text-gray-500 hover:text-gray-300 text-xs">✏️</button><button onclick="removeEndpoint('${ep.id}')" class="hidden group-hover:inline text-red-500 hover:text-red-400 text-xs">🗑️</button>`;
+    div.innerHTML=`<span class="flex-1 truncate" onclick="selEndpoint('${ep.id}')">${esc(ep.name)}</span>${ep.is_judge?'<span class="text-[9px] text-purple-400 shrink-0">judge</span>':''}<button onclick="editEndpoint('${ep.id}')" class="hidden group-hover:inline text-gray-500 hover:text-gray-300 text-xs">✏️</button><button onclick="removeEndpoint('${ep.id}')" class="hidden group-hover:inline text-red-500 hover:text-red-400 text-xs">🗑️</button>`;
     list.appendChild(div);const opt=document.createElement('option');opt.value=ep.id;opt.textContent=ep.name;sel.appendChild(opt);
   }
   populateChainConfigEndpoints();checkReady();
 }
 function selEndpoint(id){$('selEndpoint').value=id;onEndpointChange()}
 function onEndpointChange(){$('selModel').innerHTML='<option value="">— model —</option>';loadModels();checkReady()}
-function showEndpointModal(){$('endpointModal').classList.remove('hidden');$('modalTitle').textContent='Add Endpoint';$('epId').value='';$('epName').value='';$('epUrl').value='';$('epKey').value='';$('epHeaders').value='{}'}
-async function saveEndpoint(){const id=$('epId').value,body={name:$('epName').value,base_url:$('epUrl').value,api_key:$('epKey').value,extra_headers:$('epHeaders').value};if(id){body.id=id;await api('/api/endpoints/'+id,{method:'PUT',body:JSON.stringify(body)})}else await api('/api/endpoints',{method:'POST',body:JSON.stringify(body)});closeModal('endpointModal');await loadEndpoints();checkReady()}
-async function editEndpoint(id){const ep=(await api('/api/endpoints')).find(e=>e.id===id);if(!ep)return;$('epId').value=ep.id;$('epName').value=ep.name;$('epUrl').value=ep.base_url;$('epKey').value=ep.api_key;$('epHeaders').value=ep.extra_headers;$('endpointModal').classList.remove('hidden');$('modalTitle').textContent='Edit Endpoint'}
+function showEndpointModal(){$('endpointModal').classList.remove('hidden');$('modalTitle').textContent='Add Endpoint';$('epId').value='';$('epName').value='';$('epUrl').value='';$('epKey').value='';$('epHeaders').value='{}';$('epIsJudge').checked=false}
+async function saveEndpoint(){const id=$('epId').value,body={name:$('epName').value,base_url:$('epUrl').value,api_key:$('epKey').value,extra_headers:$('epHeaders').value,is_judge:$('epIsJudge').checked};if(id){body.id=id;await api('/api/endpoints/'+id,{method:'PUT',body:JSON.stringify(body)})}else await api('/api/endpoints',{method:'POST',body:JSON.stringify(body)});closeModal('endpointModal');await loadEndpoints();checkReady()}
+async function editEndpoint(id){const ep=(await api('/api/endpoints')).find(e=>e.id===id);if(!ep)return;$('epId').value=ep.id;$('epName').value=ep.name;$('epUrl').value=ep.base_url;$('epKey').value=ep.api_key;$('epHeaders').value=ep.extra_headers;$('epIsJudge').checked=!!ep.is_judge;$('endpointModal').classList.remove('hidden');$('modalTitle').textContent='Edit Endpoint'}
 async function removeEndpoint(id){if(!confirm('Delete endpoint?'))return;await api('/api/endpoints/'+id,{method:'DELETE'});await loadEndpoints()}
 async function loadModels(){const epId=$('selEndpoint').value,sel=$('selModel');sel.innerHTML='<option value="">— loading… —</option>';try{const models=await api('/api/models?endpoint_id='+epId);sel.innerHTML='<option value="">— model —</option>';models.forEach(m=>{const o=document.createElement('option');o.value=m.id;o.textContent=m.id;sel.appendChild(o)})}catch(e){sel.innerHTML=`<option value="">⚠ ${esc(e.message)}</option>`}sel.onchange=checkReady;checkReady()}
 function checkReady(){const ep=$('selEndpoint')?.value||'',md=$('selModel')?.value||'',ps=$('selPreset')?.value||'',btn=$('btnRun');if(btn)btn.disabled=!(ep&&md&&ps)||running}
@@ -423,13 +423,16 @@ async function loadQuality(){
         <div class="flex flex-wrap gap-3 items-end">
           <div><label class="block text-xs text-gray-400 mb-1">Suite</label><select id="evalSuite" onchange="loadEvalSuiteData()" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm min-w-[220px] focus:outline-none focus:ring-2 focus:ring-cyan-500">${suiteOpts||'<option value="">— no suites —</option>'}</select></div>
           <div><label class="block text-xs text-gray-400 mb-1">Endpoint</label><select id="evalEndpoint" onchange="loadEvalModels()" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm min-w-[160px] focus:outline-none focus:ring-2 focus:ring-cyan-500">${epOpts||'<option value="">— none —</option>'}</select></div>
-          <div><label class="block text-xs text-gray-400 mb-1">Model</label><select id="evalModel" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm min-w-[200px] focus:outline-none focus:ring-2 focus:ring-cyan-500"><option value="">— model —</option></select></div>
+          <div><label class="block text-xs text-gray-400 mb-1">Model</label><select id="evalModel" onchange="updateEvalJudgeHint()" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm min-w-[200px] focus:outline-none focus:ring-2 focus:ring-cyan-500"><option value="">— model —</option></select></div>
           <div><label class="block text-xs text-gray-400 mb-1">Repeats</label><input id="evalRepeats" type="number" value="3" min="1" max="20" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm w-20 focus:outline-none focus:ring-2 focus:ring-cyan-500"></div>
           <div><label class="block text-xs text-gray-400 mb-1">Temp</label><input id="evalTemp" type="number" value="0" min="0" max="2" step="0.1" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm w-16 focus:outline-none focus:ring-2 focus:ring-cyan-500"></div>
           <div><label class="block text-xs text-gray-400 mb-1">Tokens</label><input id="evalMaxTokens" type="number" value="2048" min="64" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm w-24 focus:outline-none focus:ring-2 focus:ring-cyan-500"></div>
           <div><label class="block text-xs text-gray-400 mb-1">Weights</label><select id="evalProfile" onchange="loadEvalSuiteData()" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500"></select></div>
+          <div><label class="block text-xs text-gray-400 mb-1">Judge Endpoint</label><select id="evalJudgeEndpoint" onchange="loadEvalJudgeModels()" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm min-w-[160px] focus:outline-none focus:ring-2 focus:ring-cyan-500"></select></div>
+          <div><label class="block text-xs text-gray-400 mb-1">Judge Model</label><select id="evalJudgeModel" onchange="updateEvalJudgeHint()" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm min-w-[180px] focus:outline-none focus:ring-2 focus:ring-cyan-500"><option value="">— none —</option></select></div>
           <button id="btnRunEval" onclick="runEval()" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg px-5 py-2 text-sm transition-colors">Run Eval</button>
         </div>
+        <div id="evalJudgeHint" class="text-[10px] text-gray-500"></div>
         <div id="evalProgress" class="text-xs text-gray-500"></div>
       </div>
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -443,16 +446,24 @@ async function loadQuality(){
           <div class="mt-2" style="height:220px"><canvas id="evalRadarCanvas"></canvas></div>
         </div>
       </div>
+      <div class="bg-surface-200 border border-surface-300 rounded-xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-surface-300 flex items-center justify-between"><div><h3 class="text-xs font-semibold text-gray-400 uppercase">Recent Runs</h3><p class="text-[10px] text-gray-500">Every run for this suite — the leaderboard only shows the latest per model.</p></div><button onclick="loadEvalRuns()" class="text-cyan-400 hover:text-cyan-300 text-xs">↻ Refresh</button></div>
+        <div id="evalRunList" class="p-3 overflow-x-auto"></div>
+      </div>
       <div id="evalRunDetail"></div>
       <div class="bg-surface-200 border border-surface-300 rounded-xl overflow-hidden">
-        <div class="px-4 py-3 border-b border-surface-300 flex items-center justify-between"><h3 class="text-xs font-semibold text-gray-400 uppercase">Suite Tasks</h3><button onclick="showEvalTaskModal()" class="text-cyan-400 hover:text-cyan-300 text-xs">+ Task</button></div>
+        <div class="px-4 py-3 border-b border-surface-300 flex items-center justify-between"><h3 class="text-xs font-semibold text-gray-400 uppercase">Suite Tasks</h3><div class="flex gap-3"><button onclick="showEvalTaskModal('llm_judge')" class="text-purple-400 hover:text-purple-300 text-xs">+ Judge task</button><button onclick="showEvalTaskModal()" class="text-cyan-400 hover:text-cyan-300 text-xs">+ Task</button></div></div>
         <div id="evalTaskList" class="p-3"></div>
       </div>
     </div>`;
     renderEvalCapabilities(caps);
+    const judges=caps.judge_endpoints||[];
+    const judgeSel=$('evalJudgeEndpoint');
+    if(judgeSel)judgeSel.innerHTML='<option value="">— none —</option>'+judges.map(j=>`<option value="${j.id}">${esc(j.name)}</option>`).join('');
     if(suites.length){$('evalSuite').value=suites[0].id;await loadEvalSuiteData()}
     else{renderEvalLeaderboard({entries:[]});renderEvalTasks();renderEvalCard(null)}
     await loadEvalModels();
+    await loadEvalJudgeModels();
   }catch(e){
     panel.innerHTML=`<div class="text-center py-24 text-red-400"><p class="text-lg">Failed to load quality suites</p><p class="text-sm mt-1">${esc(e.message)}</p></div>`;
   }
@@ -462,12 +473,23 @@ function renderEvalCapabilities(caps){
   const el=$('evalCapBanner');if(!el)return;
   const docker=!!caps.docker_available;
   el.className=`rounded-lg border px-4 py-2 text-xs ${docker?'border-green-800/50 bg-green-900/20 text-green-300':'border-amber-800/50 bg-amber-900/20 text-amber-300'}`;
-  el.innerHTML=`<span>${docker?'🐳 Docker available — Docker-dependent tasks can run.':'⚠ Docker unavailable — Docker-dependent tasks will be skipped (not scored).'}</span><span class="ml-3 text-gray-500">Graders: ${(caps.graders||[]).length} · Judge: Phase 2</span>`;
+  const judges=(caps.judge_endpoints||[]).length;
+  el.innerHTML=`<span>${docker?'🐳 Docker available — Docker-dependent tasks can run.':'⚠ Docker unavailable — Docker-dependent tasks will be skipped (not scored).'}</span><span class="ml-3 text-gray-500">Graders: ${(caps.graders||[]).length} · Judge: ${judges?judges+' endpoint(s)':'not configured'}</span>`;
 }
 
 async function loadEvalModels(){
   const ep=$('evalEndpoint')?.value,sel=$('evalModel');if(!sel)return;
   if(!ep){sel.innerHTML='<option value="">— model —</option>';return}
+  sel.innerHTML='<option value="">— loading… —</option>';
+  try{
+    const models=await api('/api/models?endpoint_id='+encodeURIComponent(ep));
+    sel.innerHTML='<option value="">— model —</option>'+models.map(m=>`<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+  }catch(e){sel.innerHTML=`<option value="">⚠ ${esc(e.message)}</option>`}
+}
+
+async function loadEvalJudgeModels(){
+  const ep=$('evalJudgeEndpoint')?.value,sel=$('evalJudgeModel');if(!sel)return;
+  if(!ep){sel.innerHTML='<option value="">— none —</option>';return}
   sel.innerHTML='<option value="">— loading… —</option>';
   try{
     const models=await api('/api/models?endpoint_id='+encodeURIComponent(ep));
@@ -485,13 +507,17 @@ async function loadEvalSuiteData(){
   sel.value=prev&&profiles.includes(prev)?prev:(suite.weights_profile||profiles[0]);
   const profile=sel.value;
   try{
-    const[lb,tasks]=await Promise.all([
+    const[lb,tasks,runs]=await Promise.all([
       api(`/api/eval/leaderboard?suite_id=${encodeURIComponent(id)}&weight_profile=${encodeURIComponent(profile)}`),
-      api(`/api/eval/suites/${encodeURIComponent(id)}/tasks`)
+      api(`/api/eval/suites/${encodeURIComponent(id)}/tasks`),
+      api(`/api/eval/runs?limit=50&suite_id=${encodeURIComponent(id)}`)
     ]);
     evalTasks=tasks;
+    evalRuns=runs;
     renderEvalLeaderboard(lb);
     renderEvalTasks();
+    renderEvalRuns();
+    updateEvalJudgeHint();
     renderEvalCard(lb.entries&&lb.entries.length?lb.entries[0]:null);
   }catch(e){
     const el=$('evalLeaderboard');if(el)el.innerHTML=`<p class="text-red-400 text-xs">${esc(e.message)}</p>`;
@@ -502,7 +528,9 @@ function renderEvalLeaderboard(data){
   const el=$('evalLeaderboard');if(!el)return;
   const entries=[...(data.entries||[])].sort((a,b)=>b.quality_score-a.quality_score);
   if(!entries.length){el.innerHTML='<p class="text-gray-500 text-xs py-6 text-center">No completed eval runs yet. Run the suite to build a leaderboard.</p>';return}
-  el.innerHTML=`<table class="w-full text-sm"><thead><tr class="border-b border-surface-300 bg-surface/80">
+  const judges=[...new Set(entries.map(e=>e.judge_model).filter(Boolean))];
+  const judgeWarn=judges.length>1?`<div class="mb-2 text-[10px] text-amber-400">⚠ Runs use different judge models (${judges.map(esc).join(', ')}) — scores are not directly comparable.</div>`:'';
+  el.innerHTML=judgeWarn+`<table class="w-full text-sm"><thead><tr class="border-b border-surface-300 bg-surface/80">
     <th class="text-left px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Model</th>
     <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Quality</th>
     <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Pass@k</th>
@@ -543,6 +571,63 @@ function renderEvalRadar(cats){
   if(!labels.length)return;
   const values=labels.map(k=>Math.round((cats[k]||0)*100));
   evalRadar=new Chart(el.getContext('2d'),{type:'radar',data:{labels:labels.map(l=>l.replace(/_/g,' ')),datasets:[{label:'Score %',data:values,backgroundColor:'rgba(16,185,129,0.15)',borderColor:'#10b981',pointBackgroundColor:'#10b981'}]},options:{responsive:true,maintainAspectRatio:false,animation:false,plugins:{legend:{display:false}},scales:{r:{min:0,max:100,ticks:{color:'#6b7280',backdropColor:'transparent',stepSize:25},grid:{color:'#334155'},pointLabels:{color:'#9ca3af',font:{size:9}}}}}});
+}
+
+async function loadEvalRuns(){
+  const id=$('evalSuite')?.value;if(!id)return;
+  try{
+    evalRuns=await api(`/api/eval/runs?limit=50&suite_id=${encodeURIComponent(id)}`);
+    renderEvalRuns();
+  }catch(e){
+    const el=$('evalRunList');if(el)el.innerHTML=`<p class="text-red-400 text-xs">${esc(e.message)}</p>`;
+  }
+}
+
+function renderEvalRuns(){
+  const el=$('evalRunList');if(!el)return;
+  if(!evalRuns.length){el.innerHTML='<p class="text-gray-500 text-xs py-4 text-center">No runs for this suite yet.</p>';return}
+  el.innerHTML=`<table class="w-full text-sm"><thead><tr class="border-b border-surface-300 bg-surface/80">
+    <th class="text-left px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Started</th>
+    <th class="text-left px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Model</th>
+    <th class="text-left px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Status</th>
+    <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Quality</th>
+    <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Pass@k</th>
+    <th class="text-left px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Judge</th>
+    <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Graded/Skip/Err</th>
+    <th class="px-2 py-2"></th>
+  </tr></thead><tbody class="divide-y divide-surface-300/50">${evalRuns.map(r=>{
+    const a=r.aggregate||{};
+    return `<tr class="hover:bg-surface-300/50">
+      <td class="px-2 py-2 text-[10px] text-gray-400">${fmt(r.started_at)}</td>
+      <td class="px-2 py-2 text-xs font-medium">${esc(r.model)}<div class="text-[9px] text-gray-500">${esc(r.endpoint_name)}</div></td>
+      <td class="px-2 py-2 text-[10px] ${r.status==='complete'?'text-green-400':r.status==='cancelled'?'text-amber-400':'text-red-400'}">${esc(r.status)}</td>
+      <td class="px-2 py-2 text-xs text-right text-emerald-400 font-bold">${fmtDec(a.quality_score,1)}</td>
+      <td class="px-2 py-2 text-xs text-right">${fmtPct(a.pass_at_k)}</td>
+      <td class="px-2 py-2 text-[10px] ${r.judge_model?'text-purple-300':'text-gray-500'}">${esc(r.judge_model||'none')}${r.judge_model&&r.judge_model===r.model?' <span class="text-amber-400">(self)</span>':''}</td>
+      <td class="px-2 py-2 text-[10px] text-right">${a.tasks_graded||0}/${a.tasks_skipped||0}/${a.errors||0}</td>
+      <td class="px-2 py-2 text-right whitespace-nowrap"><button onclick="showEvalRun('${r.id}')" class="text-cyan-400 hover:text-cyan-300 text-xs mr-2">View</button><button onclick="deleteEvalRun('${r.id}')" class="text-red-500 hover:text-red-400 text-xs">✕</button></td>
+    </tr>`;
+  }).join('')}</tbody></table>`;
+}
+
+async function deleteEvalRun(id){
+  if(!confirm('Delete this eval run and its task results?'))return;
+  try{await api('/api/eval/runs/'+id,{method:'DELETE'});await loadEvalSuiteData()}catch(e){alert(e.message)}
+}
+
+function updateEvalJudgeHint(){
+  const el=$('evalJudgeHint');if(!el)return;
+  const n=evalTasks.filter(t=>t.grader==='llm_judge').length;
+  if(!n){
+    el.className='text-[10px] text-amber-400';
+    el.textContent='No llm_judge tasks in this suite — the judge selection is not used. Use "+ Judge task" or change a task\'s grader to llm_judge.';
+    return;
+  }
+  const candEp=$('evalEndpoint')?.value||'',candModel=$('evalModel')?.value||'';
+  const judgeEp=$('evalJudgeEndpoint')?.value||'',judgeModel=$('evalJudgeModel')?.value||'';
+  const selfJudge=judgeEp&&judgeModel&&judgeEp===candEp&&judgeModel===candModel;
+  el.className=selfJudge?'text-[10px] text-amber-400':'text-[10px] text-purple-300';
+  el.textContent=`${n} llm_judge task(s) — the selected judge endpoint/model will be used.`+(selfJudge?' ⚠ Self-judge: same endpoint/model as the candidate.':'');
 }
 
 function renderEvalTasks(){
@@ -589,6 +674,7 @@ async function showEvalRun(runId){
             <div class="flex items-center gap-2 text-[10px]"><span class="text-gray-400">Repeat ${r.repeat_index+1}</span><span class="${r.passed?'text-green-400':'text-red-400'}">${fmtPct(r.normalized_score)}</span>${r.error?`<span class="text-red-400">${esc(r.error)}</span>`:''}</div>
             <div class="text-xs text-gray-200 whitespace-pre-wrap mt-1">${esc(r.response||'—')}</div>
             <div class="text-[10px] text-gray-500 mt-1">${esc((r.grader_detail&&r.grader_detail.reason)||'')}</div>
+            ${r.grader_detail&&r.grader_detail.judge_score!=null?`<div class="text-[10px] text-purple-400 mt-1">Judge ${r.grader_detail.judge_score}/${r.grader_detail.scale}${r.grader_detail.rationale?' · '+esc(r.grader_detail.rationale):''}</div>${(r.grader_detail.criteria_met||[]).length?`<div class="text-[10px] text-gray-500">Criteria: ${esc((r.grader_detail.criteria_met||[]).join('; '))}</div>`:''}`:''}
           </div>`).join('')}
         </div>
       </details>`;
@@ -596,7 +682,8 @@ async function showEvalRun(runId){
     el.innerHTML=`<div class="bg-surface-200 border border-surface-300 rounded-xl p-4 space-y-3 fade-in">
       <div class="flex items-center justify-between"><h3 class="text-sm font-semibold">Run ${esc(run.id)} · ${esc(run.model)}</h3><span class="text-[10px] text-gray-500">${esc(run.status)} · ${fmt(run.started_at)}</span></div>
       <div class="grid grid-cols-2 md:grid-cols-6 gap-2">${cards.map(c=>`<div class="bg-surface rounded-lg p-2 text-center"><div class="text-sm font-bold text-emerald-400">${c.v}</div><div class="text-[9px] text-gray-500">${c.l}</div></div>`).join('')}</div>
-      <div class="text-[10px] text-gray-500">Suite ${esc(run.suite_key)} v${run.suite_version} · ${esc(run.weight_profile)} · temp ${run.temperature} · ${run.repeats} repeats · judge: ${esc(run.judge_model||'none')}</div>
+      <div class="text-[10px] text-gray-500">Suite ${esc(run.suite_key)} v${run.suite_version} · ${esc(run.weight_profile)} · temp ${run.temperature} · ${run.repeats} repeats · judge: ${esc(run.judge_model||'none')}${run.judge_model?(run.judge_model===run.model?' (self-judged)':''):' (deterministic graders only)'}</div>
+      <div class="text-[10px] text-gray-600">Expand a task to see its prompt, expected spec, response, and grader reason${run.judge_model?' (including the judge verdict)':''}.</div>
       <div class="space-y-2">${taskCards||'<p class="text-xs text-gray-500">No task results.</p>'}</div>
     </div>`;
     el.scrollIntoView({behavior:'smooth',block:'start'});
@@ -610,7 +697,12 @@ async function runEval(){
   evalRunning=true;const btn=$('btnRunEval');if(btn){btn.disabled=true;btn.textContent='Running…'}
   const prog=$('evalProgress');
   prog.innerHTML='<span class="inline-block w-3 h-3 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin"></span> Starting eval…';
-  const body={suite_id:suiteId,endpoint_id:epId,model,repeats:parseInt($('evalRepeats').value)||3,temperature:parseFloat($('evalTemp').value)||0,max_tokens:parseInt($('evalMaxTokens').value)||2048,weight_profile:$('evalProfile').value||'equal'};
+  const judgeEp=$('evalJudgeEndpoint')?.value||'',judgeModel=$('evalJudgeModel')?.value||'';
+  if(evalTasks.some(t=>t.grader==='llm_judge')&&(!judgeEp||!judgeModel)){alert('This suite contains llm_judge tasks. Select a judge endpoint and judge model.');evalRunning=false;if(btn){btn.disabled=false;btn.textContent='Run Eval'}return}
+  if(judgeEp&&judgeModel&&judgeEp===epId&&judgeModel===model){
+    if(!confirm('Self-judge: the same endpoint and model will grade its own answer. Continue?')){evalRunning=false;if(btn){btn.disabled=false;btn.textContent='Run Eval'}return}
+  }
+  const body={suite_id:suiteId,endpoint_id:epId,model,repeats:parseInt($('evalRepeats').value)||3,temperature:parseFloat($('evalTemp').value)||0,max_tokens:parseInt($('evalMaxTokens').value)||2048,weight_profile:$('evalProfile').value||'equal',judge_endpoint_id:judgeEp,judge_model:judgeModel};
   try{
     const resp=await fetch('/api/eval/run?stream=true',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!resp.ok)throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
@@ -687,13 +779,13 @@ function populateEvalTaskSelects(){
   gr.innerHTML=graders.map(g=>`<option value="${g}">${g}</option>`).join('');
 }
 
-function showEvalTaskModal(){
+function showEvalTaskModal(grader=''){
   const suiteId=$('evalSuite')?.value;if(!suiteId){alert('Select a suite first.');return}
   $('evalTaskModal').classList.remove('hidden');$('evalTaskModalTitle').textContent='Add Eval Task';
   $('evalTaskId').value='';$('evalTaskSuiteId').value=suiteId;$('evalTaskName').value='';
   $('evalTaskExpected').value='{}';$('evalTaskRubric').value='';$('evalTaskWeight').value='1';$('evalTaskMaxScore').value='1';$('evalTaskTimeout').value='120';
   $('evalTaskDocker').checked=false;$('evalTaskEnabled').checked=true;
-  populateEvalTaskSelects();$('evalTaskCategory').value='reasoning';$('evalTaskGrader').value='numeric';
+  populateEvalTaskSelects();$('evalTaskCategory').value='reasoning';$('evalTaskGrader').value=grader||'numeric';
   evalTaskSteps=[''];renderEvalTaskSteps();
 }
 

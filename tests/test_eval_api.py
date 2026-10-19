@@ -62,6 +62,58 @@ class _EvalLLMHandler(BaseHTTPRequestHandler):
         pass
 
 
+class _JudgeLLMHandler(BaseHTTPRequestHandler):
+    """Scripted judge endpoint returning strict-JSON verdicts."""
+
+    verdicts: list[str] = []
+    calls: list[dict] = []
+    fail = False
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        payload = json.loads(self.rfile.read(length) or b"{}")
+        idx = len(_JudgeLLMHandler.calls)
+        _JudgeLLMHandler.calls.append(payload)
+
+        if _JudgeLLMHandler.fail:
+            body = b'{"error": "judge down"}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        raw = (_JudgeLLMHandler.verdicts[idx]
+               if idx < len(_JudgeLLMHandler.verdicts)
+               else '{"score": 5, "criteria_met": [], "rationale": "ok"}')
+        body = json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": raw}}],
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def judge_server():
+    _JudgeLLMHandler.verdicts = []
+    _JudgeLLMHandler.calls = []
+    _JudgeLLMHandler.fail = False
+    server = HTTPServer(("127.0.0.1", 0), _JudgeLLMHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    thread.join(timeout=5)
+    server.server_close()
+
+
 @pytest.fixture
 def eval_server():
     _EvalLLMHandler.responses = []
@@ -103,12 +155,14 @@ def _make_endpoint(client, base_url):
     return r.json()
 
 
-def _run(client, suite_id, endpoint_id, model="fake-model", repeats=1):
-    return client.post("/api/eval/run", json={
+def _run(client, suite_id, endpoint_id, model="fake-model", repeats=1, **extra):
+    body = {
         "suite_id": suite_id, "endpoint_id": endpoint_id, "model": model,
         "repeats": repeats, "temperature": 0.0, "max_tokens": 256,
         "weight_profile": "equal",
-    })
+    }
+    body.update(extra)
+    return client.post("/api/eval/run", json=body)
 
 
 # ── Seed & capabilities ────────────────────────────────────
@@ -120,10 +174,11 @@ def test_capabilities(client):
     assert isinstance(body["docker_available"], bool)
     assert set(body["graders"]) == {
         "exact_match", "contains_all", "regex", "numeric", "multiple_choice",
-        "json_schema", "list_match", "keyword_f1", "refusal_check",
+        "json_schema", "list_match", "keyword_f1", "refusal_check", "llm_judge",
     }
     assert "equal" in body["weight_profiles"]
     assert body["judge_endpoints"] == []
+    assert body["phases"]["judge"] is True
 
 
 def test_starter_suite_seeded_and_idempotent(client):
@@ -201,7 +256,7 @@ def test_task_crud_normalizes_prompt(client):
 def test_task_validation(client):
     suite = _make_suite(client)
     bad_grader = client.post(f"/api/eval/suites/{suite['id']}/tasks", json={
-        "name": "Bad", "prompt": "x", "category": "c", "grader": "llm_judge",
+        "name": "Bad", "prompt": "x", "category": "c", "grader": "code_tests",
     })
     assert bad_grader.status_code == 400
 
@@ -377,3 +432,214 @@ def test_delete_eval_run_clears_leaderboard(client, eval_server):
     assert client.delete(f"/api/eval/runs/{body['run_id']}").status_code == 200
     assert client.get(f"/api/eval/runs/{body['run_id']}").status_code == 404
     assert client.get(f"/api/eval/leaderboard?suite_id={suite['id']}").json()["entries"] == []
+
+
+# ── Phase 2: LLM-as-judge ──────────────────────────────────
+
+def _make_judge_endpoint(client, base_url, name="Judge"):
+    r = client.post("/api/endpoints", json={
+        "name": name, "base_url": base_url, "is_judge": True,
+    })
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _judge_suite(client):
+    suite = _make_suite(client)
+    _add_task(
+        client, suite["id"], "Judge knowledge", "llm_judge",
+        {"reference": "Canberra", "scale": 5},
+        prompt="What is the capital of Australia?",
+        category="knowledge",
+        rubric="Must name Canberra.",
+    )
+    return suite
+
+
+def test_endpoint_is_judge_flag_and_capabilities(client):
+    ep = _make_judge_endpoint(client, "http://127.0.0.1:1")
+    assert ep["is_judge"] is True
+
+    listed = client.get("/api/endpoints").json()
+    assert any(e["id"] == ep["id"] and e["is_judge"] for e in listed)
+    caps = client.get("/api/eval/capabilities").json()
+    assert any(j["id"] == ep["id"] for j in caps["judge_endpoints"])
+
+    r = client.put(f"/api/endpoints/{ep['id']}", json={
+        "id": ep["id"], "name": "Judge", "base_url": "http://127.0.0.1:1",
+        "is_judge": False,
+    })
+    assert r.status_code == 200
+    caps = client.get("/api/eval/capabilities").json()
+    assert not any(j["id"] == ep["id"] for j in caps["judge_endpoints"])
+
+
+def test_judge_run_requires_judge_config(client, eval_server):
+    ep = _make_endpoint(client, eval_server)
+    suite = _judge_suite(client)
+    r = _run(client, suite["id"], ep["id"])
+    assert r.status_code == 400
+    assert "judge" in r.json()["detail"].lower()
+
+    missing = _run(client, suite["id"], ep["id"],
+                   judge_endpoint_id="does-not-exist", judge_model="j")
+    assert missing.status_code == 404
+
+
+def test_judge_run_scores_with_separate_endpoint(client, eval_server, judge_server):
+    ep = _make_endpoint(client, eval_server)
+    judge_ep = _make_judge_endpoint(client, judge_server)
+    suite = _judge_suite(client)
+
+    _EvalLLMHandler.responses = ["Canberra"]
+    _JudgeLLMHandler.verdicts = [
+        '{"score": 5, "criteria_met": ["names Canberra"], "rationale": "correct"}'
+    ]
+    r = _run(client, suite["id"], ep["id"],
+             judge_endpoint_id=judge_ep["id"], judge_model="judge-model")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["aggregate"]["quality_score"] == 100.0
+    assert body["aggregate"]["tasks_graded"] == 1
+
+    detail = client.get(f"/api/eval/runs/{body['run_id']}").json()
+    assert detail["run"]["judge_model"] == "judge-model"
+    assert detail["run"]["judge_endpoint_id"] == judge_ep["id"]
+    verdict = detail["results"][0]["grader_detail"]
+    assert verdict["judge_score"] == 5.0
+    assert verdict["rationale"] == "correct"
+    assert verdict["criteria_met"] == ["names Canberra"]
+    assert _JudgeLLMHandler.calls[0]["model"] == "judge-model"
+    assert _JudgeLLMHandler.calls[0]["temperature"] == 0.0
+
+
+def test_judge_invalid_verdict_is_retried(client, eval_server, judge_server):
+    ep = _make_endpoint(client, eval_server)
+    judge_ep = _make_judge_endpoint(client, judge_server)
+    suite = _judge_suite(client)
+
+    _EvalLLMHandler.responses = ["Canberra"]
+    _JudgeLLMHandler.verdicts = [
+        "not valid json",
+        '{"score": 4, "criteria_met": [], "rationale": "fixed"}',
+    ]
+    body = _run(client, suite["id"], ep["id"],
+                judge_endpoint_id=judge_ep["id"], judge_model="judge-model").json()
+    assert body["aggregate"]["quality_score"] == 75.0   # (4-1)/(5-1)
+    verdict = body["results"][0]["grader_detail"]
+    assert verdict["attempts"] == 2
+    assert len(_JudgeLLMHandler.calls) == 2
+
+
+def test_judge_failure_excluded_from_scoring(client, eval_server, judge_server):
+    ep = _make_endpoint(client, eval_server)
+    judge_ep = _make_judge_endpoint(client, judge_server)
+    suite = _judge_suite(client)
+
+    _EvalLLMHandler.responses = ["Canberra"]
+    _JudgeLLMHandler.fail = True
+    body = _run(client, suite["id"], ep["id"],
+                judge_endpoint_id=judge_ep["id"], judge_model="judge-model").json()
+    assert body["status"] == "complete"
+    assert body["results"][0]["error"].startswith("judge_error")
+    assert body["aggregate"]["errors"] == 1
+    assert body["aggregate"]["tasks_graded"] == 0
+    assert body["aggregate"]["quality_score"] == 0.0
+
+
+def test_leaderboard_can_filter_by_judge_model(client, eval_server, judge_server):
+    ep = _make_endpoint(client, eval_server)
+    judge_ep = _make_judge_endpoint(client, judge_server)
+    suite = _judge_suite(client)
+    _EvalLLMHandler.responses = ["Canberra"]
+    _JudgeLLMHandler.verdicts = ['{"score": 5, "criteria_met": [], "rationale": "ok"}']
+    _run(client, suite["id"], ep["id"], model="m1",
+         judge_endpoint_id=judge_ep["id"], judge_model="judge-model")
+
+    matching = client.get(
+        f"/api/eval/leaderboard?suite_id={suite['id']}&judge_model=judge-model"
+    ).json()
+    assert len(matching["entries"]) == 1
+    other = client.get(
+        f"/api/eval/leaderboard?suite_id={suite['id']}&judge_model=other"
+    ).json()
+    assert other["entries"] == []
+
+
+def test_runs_list_keeps_individual_runs(client, eval_server):
+    """The API must expose every run, not only the leaderboard's latest per model."""
+    ep = _make_endpoint(client, eval_server)
+    suite = _make_suite(client)
+    _add_task(client, suite["id"], "Exact", "exact_match", {"value": "OK"})
+
+    _EvalLLMHandler.responses = ["OK"]
+    first = _run(client, suite["id"], ep["id"], model="same-model").json()
+    _EvalLLMHandler.responses = ["wrong"]
+    second = _run(client, suite["id"], ep["id"], model="same-model").json()
+
+    runs = client.get(f"/api/eval/runs?suite_id={suite['id']}").json()
+    assert len(runs) == 2
+    assert {r["id"] for r in runs} == {first["run_id"], second["run_id"]}
+    assert all("aggregate" in r and "judge_model" in r for r in runs)
+
+    # Leaderboard still exposes only the latest run for that model.
+    lb = client.get(f"/api/eval/leaderboard?suite_id={suite['id']}").json()
+    assert len(lb["entries"]) == 1
+    assert lb["entries"][0]["run_id"] == second["run_id"]
+
+
+# ── Judge blueprint suite ──────────────────────────────────
+
+def test_judge_blueprint_suite_seeded_idempotently(client):
+    suites = client.get("/api/eval/suites").json()
+    blueprint = [s for s in suites if s["key"] == "judge-blueprint-v1"]
+    assert len(blueprint) == 1
+
+    tasks = client.get(f"/api/eval/suites/{blueprint[0]['id']}/tasks").json()
+    assert len(tasks) == 1
+    task = tasks[0]
+    assert task["grader"] == "llm_judge"
+    assert task["category"] == "knowledge"
+    assert "Rayleigh" in task["rubric"]
+    assert task["expected"]["scale"] == 5
+    assert task["expected"]["reference"]
+
+    db.init_db()
+    suites = client.get("/api/eval/suites").json()
+    assert len([s for s in suites if s["key"] == "judge-blueprint-v1"]) == 1
+    assert len(client.get(f"/api/eval/suites/{blueprint[0]['id']}/tasks").json()) == 1
+
+
+def test_judge_blueprint_run_with_same_model(client, eval_server, judge_server):
+    """Blueprint usage: the candidate model also acts as its own judge."""
+    blueprint = next(
+        s for s in client.get("/api/eval/suites").json()
+        if s["key"] == "judge-blueprint-v1"
+    )
+    ep = _make_endpoint(client, eval_server)
+    judge_ep = _make_judge_endpoint(client, judge_server)
+    model = "DeepSeek-V4.1-Flash-1017"
+
+    _EvalLLMHandler.responses = [
+        "Sunlight is scattered by air molecules. Rayleigh scattering is stronger "
+        "for shorter wavelengths, so blue light dominates the sky."
+    ]
+    _JudgeLLMHandler.verdicts = [
+        '{"score": 5, "criteria_met": ["Rayleigh scattering", "wavelength dependence"], '
+        '"rationale": "Accurate and concise."}'
+    ]
+
+    body = _run(
+        client, blueprint["id"], ep["id"], model=model,
+        judge_endpoint_id=judge_ep["id"], judge_model=model,
+    ).json()
+    assert body["status"] == "complete"
+    assert body["aggregate"]["quality_score"] == 100.0
+
+    detail = client.get(f"/api/eval/runs/{body['run_id']}").json()
+    assert detail["run"]["model"] == model
+    assert detail["run"]["judge_model"] == model
+    verdict = detail["results"][0]["grader_detail"]
+    assert verdict["judge_model"] == model
+    assert verdict["judge_score"] == 5.0
+    assert verdict["rationale"] == "Accurate and concise."
