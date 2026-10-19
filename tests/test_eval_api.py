@@ -742,3 +742,136 @@ def test_code_task_run_with_mocked_docker(client, eval_server, monkeypatch):
     assert body["aggregate"]["quality_score"] == 100.0
     assert body["results"][0]["execution_backend"] == "docker"
     assert body["results"][0]["grader_detail"]["tests_total"] == 2
+
+
+# ── Phase 4: overrides, regressions, export, trends ────────
+
+def test_human_override_recomputes_aggregate(client, eval_server):
+    ep = _make_endpoint(client, eval_server)
+    suite = _make_suite(client)
+    _add_task(client, suite["id"], "Exact", "exact_match", {"value": "OK"})
+
+    _EvalLLMHandler.responses = ["wrong"]
+    body = _run(client, suite["id"], ep["id"]).json()
+    assert body["aggregate"]["quality_score"] == 0.0
+    tr_id = body["results"][0]["id"]
+
+    r = client.post(f"/api/eval/task-results/{tr_id}/override", json={
+        "score": 1.0, "note": "human review: acceptable",
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["task_result"]["override_score"] == 1.0
+    assert r.json()["run"]["aggregate"]["quality_score"] == 100.0
+
+    detail = client.get(f"/api/eval/runs/{body['run_id']}").json()
+    assert detail["run"]["aggregate"]["quality_score"] == 100.0
+    assert detail["results"][0]["override_score"] == 1.0
+    assert detail["results"][0]["override_note"] == "human review: acceptable"
+
+    lb = client.get(f"/api/eval/leaderboard?suite_id={suite['id']}").json()
+    assert lb["entries"][0]["quality_score"] == 100.0
+
+    cleared = client.delete(f"/api/eval/task-results/{tr_id}/override")
+    assert cleared.status_code == 200
+    detail = client.get(f"/api/eval/runs/{body['run_id']}").json()
+    assert detail["run"]["aggregate"]["quality_score"] == 0.0
+    assert detail["results"][0]["override_score"] is None
+
+
+def test_override_validation(client, eval_server):
+    ep = _make_endpoint(client, eval_server)
+    suite = _make_suite(client)
+    _add_task(client, suite["id"], "Exact", "exact_match", {"value": "OK"})
+    _EvalLLMHandler.responses = ["OK"]
+    body = _run(client, suite["id"], ep["id"]).json()
+    tr_id = body["results"][0]["id"]
+
+    assert client.post(f"/api/eval/task-results/{tr_id}/override",
+                       json={"score": 1.5}).status_code == 422
+    assert client.post("/api/eval/task-results/nope/override",
+                       json={"score": 0.5}).status_code == 404
+    assert client.delete("/api/eval/task-results/nope/override").status_code == 404
+
+
+def test_compare_previous_run(client, eval_server):
+    ep = _make_endpoint(client, eval_server)
+    suite = _make_suite(client)
+    _add_task(client, suite["id"], "Exact", "exact_match",
+              {"value": "OK", "normalize": ["case"]})
+
+    _EvalLLMHandler.responses = ["OK"]
+    first = _run(client, suite["id"], ep["id"], model="m").json()
+    _EvalLLMHandler.calls = 0
+    _EvalLLMHandler.responses = ["wrong"]
+    second = _run(client, suite["id"], ep["id"], model="m").json()
+
+    no_prev = client.get(f"/api/eval/runs/{first['run_id']}/compare-previous").json()
+    assert no_prev["previous"] is None
+    assert no_prev["delta"] is None
+
+    cmp = client.get(f"/api/eval/runs/{second['run_id']}/compare-previous").json()
+    assert cmp["previous"]["id"] == first["run_id"]
+    assert cmp["delta"]["quality_score"] == -100.0
+    assert cmp["judge_model_changed"] is False
+    assert len(cmp["regressions"]) == 1
+    reg = cmp["regressions"][0]
+    assert reg["task_name"] == "Exact"
+    assert reg["previous_score"] == 1.0
+    assert reg["current_score"] == 0.0
+    assert reg["previous_passed"] is True
+    assert reg["current_passed"] is False
+
+
+def test_export_json_and_csv(client, eval_server):
+    ep = _make_endpoint(client, eval_server)
+    suite = _make_suite(client)
+    _add_task(client, suite["id"], "Exact", "exact_match", {"value": "OK"})
+    _EvalLLMHandler.responses = ["OK"]
+    body = _run(client, suite["id"], ep["id"]).json()
+    run_id = body["run_id"]
+
+    js = client.get(f"/api/eval/runs/{run_id}/export?format=json")
+    assert js.status_code == 200
+    assert "application/json" in js.headers["content-type"]
+    assert "attachment" in js.headers["content-disposition"]
+    payload = js.json()
+    assert payload["run"]["id"] == run_id
+    assert len(payload["results"]) == 1
+
+    csv_resp = client.get(f"/api/eval/runs/{run_id}/export?format=csv")
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["content-type"]
+    assert "attachment" in csv_resp.headers["content-disposition"]
+    lines = csv_resp.text.strip().splitlines()
+    assert lines[0].startswith("run_id,model,suite_key")
+    assert len(lines) == 2  # header + one repeat
+
+    assert client.get("/api/eval/runs/nope/export").status_code == 404
+
+
+def test_eval_trends(client, eval_server):
+    ep = _make_endpoint(client, eval_server)
+    suite = _make_suite(client)
+    _add_task(client, suite["id"], "Exact", "exact_match", {"value": "OK"})
+
+    _EvalLLMHandler.responses = ["OK"]
+    first = _run(client, suite["id"], ep["id"], model="model-a").json()
+    _EvalLLMHandler.responses = ["wrong"]
+    second = _run(client, suite["id"], ep["id"], model="model-a").json()
+    _EvalLLMHandler.responses = ["OK"]
+    third = _run(client, suite["id"], ep["id"], model="model-b").json()
+
+    body = client.get(f"/api/eval/trends?suite_id={suite['id']}").json()
+    assert body["suite_version"] == 1
+    assert len(body["points"]) == 3
+    assert {p["run_id"] for p in body["points"]} == {
+        first["run_id"], second["run_id"], third["run_id"],
+    }
+    assert all("quality_score" in p and "pass_at_k" in p for p in body["points"])
+
+    filtered = client.get(
+        f"/api/eval/trends?suite_id={suite['id']}&model=model-b"
+    ).json()
+    assert len(filtered["points"]) == 1
+    assert filtered["points"][0]["model"] == "model-b"
+    assert client.get("/api/eval/trends?suite_id=nope").status_code == 404

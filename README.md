@@ -73,6 +73,9 @@ uv run pytest
 - **Quality benchmarks** — versioned graded suites, deterministic graders, per-capability quality scores, pass@k, consistency, and a Quality tab with leaderboard + drill-down
 - **LLM-as-judge grading** — flag an endpoint as a judge, score open-ended tasks against a rubric, and pin the judge model per run
 - **Docker-only code execution** — grade generated Python against hidden unit tests inside a locked-down container; coding tasks are skipped when Docker is unavailable
+- **Human overrides** — record a reviewer score and note alongside the automatic score; run aggregates recompute immediately
+- **Regression comparison** — compare a run with the previous run for the same model/suite/version/profile
+- **Export & quality trends** — download a run as JSON or CSV, and chart quality over time per model
 - **Error classification** — HTTP errors, timeouts, and network failures are categorized automatically
 - **CLI entry point** — run `llm-bench` after installation to start the dashboard directly
 - **Start script** — `./start.sh` bootstraps dependencies and launches the server (foreground or `--bg`)
@@ -215,6 +218,11 @@ No migration system is used; schema changes are handled via inline `ALTER TABLE`
 | `DELETE` | `/api/eval/runs/{id}` | Delete an eval run |
 | `GET` | `/api/eval/leaderboard?suite_id=&judge_model=` | Latest run per model, ranked by quality |
 | `GET` | `/api/eval/models/{model}` | Quality card + run history for a model |
+| `POST` | `/api/eval/task-results/{id}/override` | Set a human override score (0–1) and note |
+| `DELETE` | `/api/eval/task-results/{id}/override` | Clear a human override |
+| `GET` | `/api/eval/runs/{id}/compare-previous` | Delta vs the previous run for the same model/suite/version/profile |
+| `GET` | `/api/eval/runs/{id}/export?format=json|csv` | Download the run and task results |
+| `GET` | `/api/eval/trends?suite_id=` | Chronological quality points per model |
 
 The chain benchmark feature executes multiple swap configs in sequence, one after another. Each step can succeed or fail independently — partial failures do not abort the entire chain. SSE streaming (`?stream=true`) yields real-time events (`start`, `step`, `complete`, `error`) as each step completes.
 
@@ -334,6 +342,8 @@ consistency      = 1 − mean(stdev of repeat scores)      (null when repeats = 
 ```
 
 Failed generations are excluded from scoring and reported as `errors`; tasks with no graded repeats are reported as `tasks_skipped`. Comparability requires the same suite version, weight profile, repeats, and judge model; the judge model is pinned per run.
+
+Human overrides are stored separately (`override_score`, `override_note`, `override_at`) and take precedence over the automatic normalized score when aggregating a run. Clearing an override restores the automatic score. The run detail shows a **Compared to previous run** block with quality/category deltas and flagged regressions (drop ≥ 20 percentage points, or a task that passed before and fails now). Runs can be exported as JSON or CSV, and the Quality tab charts quality over time per model.
 
 ### Quality tab
 

@@ -504,6 +504,9 @@ def init_db() -> None:
                 benchmark_result_id TEXT NOT NULL DEFAULT '',
                 error TEXT NOT NULL DEFAULT '',
                 execution_backend TEXT NOT NULL DEFAULT '',
+                override_score REAL,
+                override_note TEXT NOT NULL DEFAULT '',
+                override_at TEXT NOT NULL DEFAULT '',
                 UNIQUE (eval_run_id, task_id, repeat_index),
                 FOREIGN KEY (eval_run_id) REFERENCES eval_runs(id)
             );
@@ -542,6 +545,9 @@ def init_db() -> None:
             ("chain_runs", "current_model", "TEXT NOT NULL DEFAULT ''"),
             ("chain_runs", "steps_done", "INTEGER NOT NULL DEFAULT 0"),
             ("chain_runs", "heartbeat", "TEXT NOT NULL DEFAULT ''"),
+            ("eval_task_results", "override_score", "REAL"),
+            ("eval_task_results", "override_note", "TEXT NOT NULL DEFAULT ''"),
+            ("eval_task_results", "override_at", "TEXT NOT NULL DEFAULT ''"),
         ]:
             try:
                 conn.execute(f"ALTER TABLE {col_def[0]} ADD COLUMN {col_def[1]} {col_def[2]}")
@@ -1469,12 +1475,13 @@ def save_eval_task_result(tr: EvalTaskResult) -> EvalTaskResult:
         conn.execute(
             "INSERT OR REPLACE INTO eval_task_results "
             "(id, eval_run_id, task_id, repeat_index, response, score, max_score, "
-            "normalized_score, passed, grader_detail, benchmark_result_id, error, execution_backend) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "normalized_score, passed, grader_detail, benchmark_result_id, error, execution_backend, "
+            "override_score, override_note, override_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tr.id, tr.eval_run_id, tr.task_id, tr.repeat_index, tr.response,
              tr.score, tr.max_score, tr.normalized_score, 1 if tr.passed else 0,
              json.dumps(tr.grader_detail), tr.benchmark_result_id, tr.error,
-             tr.execution_backend),
+             tr.execution_backend, tr.override_score, tr.override_note, tr.override_at),
         )
         conn.commit()
     return tr
@@ -1488,6 +1495,91 @@ def list_eval_task_results(run_id: str) -> List[EvalTaskResult]:
             (run_id,),
         ).fetchall()
     return [_row_to_eval_task_result(r) for r in rows]
+
+
+def get_eval_task_result(task_result_id: str) -> EvalTaskResult | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM eval_task_results WHERE id=?", (task_result_id,)
+        ).fetchone()
+    return _row_to_eval_task_result(row) if row else None
+
+
+def set_eval_task_override(task_result_id: str, score: float | None, note: str = "") -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE eval_task_results SET override_score=?, override_note=?, override_at=? "
+            "WHERE id=?",
+            (score, note, datetime.datetime.now().isoformat() if score is not None else "",
+             task_result_id),
+        )
+        conn.commit()
+
+
+def clear_eval_task_override(task_result_id: str) -> None:
+    set_eval_task_override(task_result_id, None, "")
+
+
+def get_previous_eval_run(run_id: str) -> EvalRun | None:
+    """Previous completed run for the same suite/model/version/weight profile."""
+    with get_conn() as conn:
+        current = conn.execute(
+            "SELECT suite_id, model, suite_version, weight_profile, rowid "
+            "FROM eval_runs WHERE id=?",
+            (run_id,),
+        ).fetchone()
+        if current is None:
+            return None
+        row = conn.execute(
+            "SELECT * FROM eval_runs "
+            "WHERE suite_id=? AND model=? AND suite_version=? AND weight_profile=? "
+            "AND status='complete' AND rowid < ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (current["suite_id"], current["model"], current["suite_version"],
+             current["weight_profile"], current["rowid"]),
+        ).fetchone()
+    return _row_to_eval_run(row) if row else None
+
+
+def get_eval_trends(suite_id: str, weight_profile: str | None = None,
+                    suite_version: int | None = None, model: str | None = None,
+                    limit: int = 500) -> list[dict]:
+    """Completed runs in chronological order for quality trend charts."""
+    conditions, params = ["suite_id = ?", "status = 'complete'"], [suite_id]
+    if weight_profile:
+        conditions.append("weight_profile = ?")
+        params.append(weight_profile)
+    if suite_version is not None:
+        conditions.append("suite_version = ?")
+        params.append(suite_version)
+    if model:
+        conditions.append("model = ?")
+        params.append(model)
+    params.append(limit)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM eval_runs WHERE {' AND '.join(conditions)} "
+            "ORDER BY started_at ASC, rowid ASC LIMIT ?",
+            params,
+        ).fetchall()
+    out = []
+    for row in rows:
+        run = _row_to_eval_run(row)
+        agg = run.aggregate or {}
+        out.append({
+            "run_id": run.id,
+            "model": run.model,
+            "started_at": run.started_at,
+            "quality_score": agg.get("quality_score", 0.0),
+            "pass_at_k": agg.get("pass_at_k", 0.0),
+            "consistency": agg.get("consistency"),
+            "median_tps": agg.get("median_tps", 0.0),
+            "median_ttft": agg.get("median_ttft", 0.0),
+            "judge_model": run.judge_model,
+            "weight_profile": run.weight_profile,
+            "suite_version": run.suite_version,
+        })
+    return out
 
 
 # ── Quality Evaluation: leaderboard & model card ──────────

@@ -38,6 +38,17 @@ def _task_result_dict(tr: EvalTaskResult, task: EvalTask) -> dict:
     return d
 
 
+def effective_score(tr: EvalTaskResult) -> float:
+    """Human override wins; otherwise the automatic normalized score."""
+    return tr.override_score if tr.override_score is not None else tr.normalized_score
+
+
+def effective_passed(tr: EvalTaskResult) -> bool:
+    if tr.override_score is not None:
+        return tr.override_score >= PASS_THRESHOLD
+    return tr.passed
+
+
 def _aggregate(
     run: EvalRun,
     suite,
@@ -63,7 +74,7 @@ def _aggregate(
         graded = by_task.get(task.id)
         if not graded:
             continue
-        task_score = statistics.fmean(tr.normalized_score for tr in graded)
+        task_score = statistics.fmean(effective_score(tr) for tr in graded)
         task_scores[task.id] = task_score
         category_pairs.setdefault(task.category, []).append((task.weight, task_score))
 
@@ -84,7 +95,7 @@ def _aggregate(
         sum(
             1 for task in tasks
             if task.id in task_scores
-            and any(tr.passed for tr in by_task[task.id])
+            and any(effective_passed(tr) for tr in by_task[task.id])
         ) / len(graded_tasks)
         if graded_tasks else 0.0
     )
@@ -92,7 +103,7 @@ def _aggregate(
     consistency = None
     if run.repeats > 1:
         stds = [
-            statistics.pstdev([tr.normalized_score for tr in graded])
+            statistics.pstdev([effective_score(tr) for tr in graded])
             for graded in by_task.values()
             if len(graded) >= 2
         ]
@@ -119,6 +130,32 @@ def _aggregate(
         "suite_version": run.suite_version,
         "repeats": run.repeats,
     }
+
+
+async def recompute_eval_run(run_id: str) -> EvalRun | None:
+    """Rebuild a run's aggregate after a human score override."""
+    run = await db._db_sync(db.get_eval_run, run_id)
+    if run is None:
+        return None
+    suite = await db._db_sync(db.get_eval_suite, run.suite_id)
+    tasks = await db._db_sync(db.list_eval_tasks, run.suite_id)
+    results = await db._db_sync(db.list_eval_task_results, run_id)
+
+    tps_values: list[float] = []
+    ttft_values: list[float] = []
+    for tr in results:
+        if not tr.benchmark_result_id:
+            continue
+        br = await db._db_sync(db.get_result, tr.benchmark_result_id)
+        if br and br.get("success"):
+            if br.get("tokens_per_second"):
+                tps_values.append(float(br["tokens_per_second"]))
+            if br.get("time_to_first_token_ms"):
+                ttft_values.append(float(br["time_to_first_token_ms"]))
+
+    run.aggregate = _aggregate(run, suite, tasks, results, tps_values, ttft_values)
+    await db._db_sync(db.save_eval_run, run)
+    return run
 
 
 async def _execute_eval(

@@ -177,6 +177,10 @@ class EvalTaskResult:
     benchmark_result_id: str = ""
     error: str = ""
     execution_backend: str = ""  # none for deterministic graders; docker for code (Phase 3)
+    # Human override: stored alongside the automatic score, never replacing it.
+    override_score: float | None = None   # normalized 0..1
+    override_note: str = ""
+    override_at: str = ""
 
 
 class ErrorCategory(str, Enum):

@@ -227,6 +227,23 @@ canvas[id^="chart"]{width:100%!important;height:220px!important;max-height:220px
   </div>
 </div>
 
+<!-- Eval override modal -->
+<div id="evalOverrideModal" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+  <div class="bg-surface-200 border border-surface-400 rounded-xl w-full max-w-md p-6 fade-in">
+    <h3 class="text-lg font-semibold mb-1">Override score</h3>
+    <p id="evalOverrideTask" class="text-xs text-gray-500 mb-4"></p><input type="hidden" id="evalOverrideId">
+    <div class="space-y-3">
+      <div><label class="block text-xs text-gray-400 mb-1">Human score (0-100)</label><input id="evalOverrideScore" type="number" min="0" max="100" step="0.1" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500"></div>
+      <div><label class="block text-xs text-gray-400 mb-1">Note</label><textarea id="evalOverrideNote" rows="2" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500" placeholder="Why this score differs from the automatic grader"></textarea></div>
+    </div>
+    <div class="flex justify-end gap-2 mt-5">
+      <button id="evalOverrideClear" onclick="clearEvalOverride()" class="mr-auto px-3 py-2 text-xs text-amber-400 hover:text-amber-300 rounded-lg">Clear override</button>
+      <button onclick="closeModal('evalOverrideModal')" class="px-4 py-2 text-sm text-gray-400 hover:text-gray-200 rounded-lg">Cancel</button>
+      <button onclick="saveEvalOverride()" class="px-4 py-2 text-sm bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-medium">Save</button>
+    </div>
+  </div>
+</div>
+
 <!-- Detail modal -->
 <div id="detailModal" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
   <div class="bg-surface-200 border border-surface-400 rounded-xl w-full max-w-3xl max-h-[90vh] flex flex-col fade-in">
@@ -276,6 +293,6 @@ canvas[id^="chart"]{width:100%!important;height:220px!important;max-height:220px
   });
 })();
 </script>
-<script src="/static/app.js?v=13"></script>
+<script src="/static/app.js?v=14"></script>
 </body>
 </html>

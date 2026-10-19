@@ -3,6 +3,7 @@ let presets={},running=false,sortCol='created_at',sortDir='desc',allResults=[],c
 let presetSteps=[];  // steps editor state
 let evalSuites=[],evalCaps=null,evalTasks=[],evalRuns=[],evalTaskSteps=[''],evalRadar=null,evalRunning=false;
 let evalProgressTasks=[],evalProgressLog=[],evalProgressMeta='',evalProgressFinished=false,evalProgressDetailsOpen=false;
+let evalResultById={},evalDetailRunId='',evalTrendChart=null,evalTrends=[];
 const $=s=>document.getElementById(s);
 const esc=s=>{const d=document.createElement('div');d.textContent=s;return d.innerHTML};
 const fmt=d=>d?new Date(d).toLocaleString():'—';
@@ -404,6 +405,7 @@ function defaultEvalWeights(){
 async function loadQuality(){
   const panel=$('panel-quality');
   if(evalRadar){try{evalRadar.destroy()}catch(e){}evalRadar=null}
+  if(evalTrendChart){try{evalTrendChart.destroy()}catch(e){}evalTrendChart=null}
   panel.innerHTML='<div class="text-center py-24"><div class="inline-block w-10 h-10 border-4 border-cyan-500 border-t-transparent rounded-full animate-spin mb-4"></div><p class="text-sm text-gray-400">Loading quality suites…</p></div>';
   try{
     const[caps,suites,eps]=await Promise.all([api('/api/eval/capabilities'),api('/api/eval/suites'),api('/api/endpoints')]);
@@ -446,6 +448,11 @@ async function loadQuality(){
           <div id="evalCard"></div>
           <div class="mt-2" style="height:220px"><canvas id="evalRadarCanvas"></canvas></div>
         </div>
+      </div>
+      <div class="bg-surface-200 border border-surface-300 rounded-xl p-4">
+        <h3 class="text-xs font-semibold text-gray-400 uppercase mb-2">Quality Trend</h3>
+        <p id="evalTrendEmpty" class="text-xs text-gray-500 hidden">No completed runs yet.</p>
+        <div id="evalTrendWrap" style="height:240px"><canvas id="evalTrendCanvas"></canvas></div>
       </div>
       <div class="bg-surface-200 border border-surface-300 rounded-xl overflow-hidden">
         <div class="px-4 py-3 border-b border-surface-300 flex items-center justify-between"><div><h3 class="text-xs font-semibold text-gray-400 uppercase">Recent Runs</h3><p class="text-[10px] text-gray-500">Every run for this suite — the leaderboard only shows the latest per model.</p></div><button onclick="loadEvalRuns()" class="text-cyan-400 hover:text-cyan-300 text-xs">↻ Refresh</button></div>
@@ -515,16 +522,19 @@ async function loadEvalSuiteData(){
   sel.value=prev&&profiles.includes(prev)?prev:(suite.weights_profile||profiles[0]);
   const profile=sel.value;
   try{
-    const[lb,tasks,runs]=await Promise.all([
+    const[lb,tasks,runs,trends]=await Promise.all([
       api(`/api/eval/leaderboard?suite_id=${encodeURIComponent(id)}&weight_profile=${encodeURIComponent(profile)}`),
       api(`/api/eval/suites/${encodeURIComponent(id)}/tasks`),
-      api(`/api/eval/runs?limit=50&suite_id=${encodeURIComponent(id)}`)
+      api(`/api/eval/runs?limit=50&suite_id=${encodeURIComponent(id)}`),
+      api(`/api/eval/trends?suite_id=${encodeURIComponent(id)}&weight_profile=${encodeURIComponent(profile)}`)
     ]);
     evalTasks=tasks;
     evalRuns=runs;
+    evalTrends=trends.points||[];
     renderEvalLeaderboard(lb);
     renderEvalTasks();
     renderEvalRuns();
+    renderEvalTrend();
     updateEvalJudgeHint();
     renderEvalCard(lb.entries&&lb.entries.length?lb.entries[0]:null);
   }catch(e){
@@ -652,19 +662,98 @@ function renderEvalTasks(){
   </div>`).join('');
 }
 
+function renderEvalTrend(){
+  const wrap=$('evalTrendWrap'),empty=$('evalTrendEmpty'),canvas=$('evalTrendCanvas');
+  if(!wrap||!canvas)return;
+  if(evalTrendChart){try{evalTrendChart.destroy()}catch(e){}evalTrendChart=null}
+  if(!evalTrends.length){wrap.classList.add('hidden');if(empty)empty.classList.remove('hidden');return}
+  wrap.classList.remove('hidden');if(empty)empty.classList.add('hidden');
+  const labels=evalTrends.map(p=>(p.started_at||'').slice(5,16).replace('T',' '));
+  const models=[...new Set(evalTrends.map(p=>p.model))];
+  const palette=['#06b6d4','#f59e0b','#22c55e','#ec4899','#8b5cf6','#ef4444','#3b82f6'];
+  const datasets=models.map((m,i)=>({
+    label:m,
+    data:evalTrends.map(p=>p.model===m?p.quality_score:null),
+    borderColor:palette[i%palette.length],
+    backgroundColor:palette[i%palette.length]+'22',
+    tension:0.2,spanGaps:true,pointRadius:2,fill:false
+  }));
+  evalTrendChart=new Chart(canvas.getContext('2d'),{type:'line',data:{labels,datasets},options:{responsive:true,maintainAspectRatio:false,animation:false,plugins:{legend:{labels:{color:'#9ca3af',font:{size:10}}}},scales:{x:{ticks:{color:'#6b7280',font:{size:9},maxRotation:45},grid:{color:'#1e293b'}},y:{min:0,max:100,ticks:{color:'#6b7280',font:{size:9}},grid:{color:'#1e293b'}}}}});
+}
+
+function renderEvalComparison(cmp){
+  if(!cmp)return '';
+  if(!cmp.previous)return '<div class="bg-surface rounded-lg p-3 text-[10px] text-gray-500">No previous completed run for this model / suite version / weight profile.</div>';
+  const d=cmp.delta||{};
+  const q=Number(d.quality_score)||0;
+  const cls=q>0?'text-green-400':q<0?'text-red-400':'text-gray-400';
+  const cats=Object.entries(d.categories||{}).map(([c,v])=>{
+    const n=Number(v)||0;
+    const cc=n>0?'text-green-400':n<0?'text-red-400':'text-gray-400';
+    return `<span class="px-1.5 py-0.5 rounded bg-surface ${cc}">${esc(c.replace(/_/g,' '))} ${n>0?'+':''}${(n*100).toFixed(1)}pp</span>`;
+  }).join('');
+  const regs=(cmp.regressions||[]).map(r=>`<div class="text-[10px] text-red-400">${esc(r.task_name)}: ${fmtPct(r.previous_score)} → ${fmtPct(r.current_score)} (${((Number(r.delta)||0)*100).toFixed(1)}pp)</div>`).join('');
+  return `<div class="bg-surface rounded-lg p-3 border border-surface-300/50">
+    <div class="flex items-center justify-between"><h4 class="text-[10px] font-semibold uppercase text-gray-400">Compared to previous run</h4><span class="${cls} text-xs font-bold">${q>0?'+':''}${fmtDec(q,1)} quality</span></div>
+    <div class="text-[10px] text-gray-500 mt-1">${fmt(cmp.previous.started_at)} · ${esc(cmp.previous.model)}${cmp.judge_model_changed?' · ⚠ judge model changed — not directly comparable':''}</div>
+    <div class="mt-2 flex flex-wrap gap-1">${cats||'<span class="text-[10px] text-gray-500">No category deltas</span>'}</div>
+    ${regs?`<div class="mt-2 space-y-0.5"><div class="text-[10px] text-red-400 font-semibold">Regressions</div>${regs}</div>`:'<div class="mt-2 text-[10px] text-green-400">No regressions flagged.</div>'}
+  </div>`;
+}
+
+function showOverrideModal(trId){
+  const r=evalResultById[trId];if(!r)return;
+  $('evalOverrideId').value=trId;
+  $('evalOverrideTask').textContent=`${r.task_name} · repeat ${r.repeat_index+1}`;
+  const base=r.override_score!=null?r.override_score:r.normalized_score;
+  $('evalOverrideScore').value=(Number(base)*100).toFixed(1);
+  $('evalOverrideNote').value=r.override_note||'';
+  $('evalOverrideClear').style.display=r.override_score!=null?'':'none';
+  $('evalOverrideModal').classList.remove('hidden');
+}
+
+async function saveEvalOverride(){
+  const id=$('evalOverrideId').value;
+  const pct=parseFloat($('evalOverrideScore').value);
+  if(!Number.isFinite(pct)||pct<0||pct>100){alert('Score must be between 0 and 100.');return}
+  try{
+    await api('/api/eval/task-results/'+id+'/override',{method:'POST',body:JSON.stringify({score:pct/100,note:$('evalOverrideNote').value})});
+    closeModal('evalOverrideModal');
+    await loadEvalSuiteData();
+    if(evalDetailRunId)await showEvalRun(evalDetailRunId);
+  }catch(e){alert(e.message)}
+}
+
+async function clearEvalOverride(){
+  const id=$('evalOverrideId').value;
+  try{
+    await api('/api/eval/task-results/'+id+'/override',{method:'DELETE'});
+    closeModal('evalOverrideModal');
+    await loadEvalSuiteData();
+    if(evalDetailRunId)await showEvalRun(evalDetailRunId);
+  }catch(e){alert(e.message)}
+}
+
 async function showEvalRun(runId){
   const el=$('evalRunDetail');if(!el)return;
+  evalDetailRunId=runId;
   el.innerHTML='<p class="text-xs text-gray-500">Loading run…</p>';
   try{
-    const d=await api('/api/eval/runs/'+encodeURIComponent(runId));
+    const[d,cmp]=await Promise.all([
+      api('/api/eval/runs/'+encodeURIComponent(runId)),
+      api('/api/eval/runs/'+encodeURIComponent(runId)+'/compare-previous').catch(()=>null)
+    ]);
     const run=d.run,agg=run.aggregate||{},results=d.results||[];
+    evalResultById={};results.forEach(r=>evalResultById[r.id]=r);
     const byTask={};results.forEach(r=>{(byTask[r.task_id]=byTask[r.task_id]||[]).push(r)});
+    const eff=r=>r.override_score!=null?r.override_score:r.normalized_score;
+    const effPassed=r=>r.override_score!=null?r.override_score>=0.5:r.passed;
     const cards=[{l:'Quality',v:fmtDec(agg.quality_score,1)},{l:'Pass@k',v:fmtPct(agg.pass_at_k)},{l:'Consistency',v:agg.consistency==null?'—':fmtPct(agg.consistency)},{l:'Median Tok/s',v:fmtDec(agg.median_tps,1)},{l:'Median TTFT',v:fmtMs(agg.median_ttft)},{l:'Tasks',v:`${agg.tasks_graded||0} / ${agg.tasks_skipped||0} / ${agg.errors||0}`}];
     const taskCards=(d.tasks||[]).map(t=>{
       const trs=byTask[t.id]||[];
-      const scores=trs.filter(r=>!r.error).map(r=>r.normalized_score);
+      const scores=trs.filter(r=>!r.error).map(eff);
       const avg=scores.length?scores.reduce((a,b)=>a+b,0)/scores.length:0;
-      const passed=trs.some(r=>r.passed);
+      const passed=trs.some(effPassed);
       return `<details class="bg-surface rounded-lg p-3">
         <summary class="cursor-pointer flex items-center gap-2 text-xs">
           <span class="font-medium flex-1">${esc(t.name)}</span>
@@ -678,21 +767,39 @@ async function showEvalRun(runId){
           <div class="text-xs text-gray-300 whitespace-pre-wrap bg-surface-200 rounded p-2">${esc(t.prompt)}</div>
           <div class="text-[10px] text-gray-500 uppercase">Expected / spec</div>
           <pre class="text-[10px] text-gray-400 bg-surface-200 rounded p-2 overflow-x-auto">${esc(JSON.stringify(t.expected||{},null,2))}</pre>
-          ${trs.map(r=>`<div class="border-t border-surface-300/50 pt-2">
-            <div class="flex items-center gap-2 text-[10px]"><span class="text-gray-400">Repeat ${r.repeat_index+1}</span><span class="${r.passed?'text-green-400':'text-red-400'}">${fmtPct(r.normalized_score)}</span>${r.error?`<span class="text-red-400">${esc(r.error)}</span>`:''}</div>
-            <div class="text-xs text-gray-200 whitespace-pre-wrap mt-1">${esc(r.response||'—')}</div>
-            <div class="text-[10px] text-gray-500 mt-1">${esc((r.grader_detail&&r.grader_detail.reason)||'')}</div>
-            ${r.grader_detail&&r.grader_detail.judge_score!=null?`<div class="text-[10px] text-purple-400 mt-1">Judge ${r.grader_detail.judge_score}/${r.grader_detail.scale}${r.grader_detail.rationale?' · '+esc(r.grader_detail.rationale):''}</div>${(r.grader_detail.criteria_met||[]).length?`<div class="text-[10px] text-gray-500">Criteria: ${esc((r.grader_detail.criteria_met||[]).join('; '))}</div>`:''}`:''}
-            ${r.grader_detail&&r.grader_detail.tests_total!=null?`<div class="text-[10px] text-cyan-400 mt-1">Tests ${r.grader_detail.tests_passed}/${r.grader_detail.tests_total} passed${r.grader_detail.duration_ms!=null?' · '+r.grader_detail.duration_ms+' ms':''}${r.grader_detail.image?' · '+esc(r.grader_detail.image):''}</div>${(r.grader_detail.failures||[]).length?`<div class="text-[10px] text-red-400">${esc((r.grader_detail.failures||[]).map(f=>f.name+': '+f.error).join(' | '))}</div>`:''}${(r.grader_detail.stdout||r.grader_detail.stderr)?`<details class="mt-1"><summary class="text-[10px] text-gray-500 cursor-pointer">stdout / stderr</summary><pre class="text-[10px] text-gray-400 bg-surface-200 rounded p-2 overflow-x-auto whitespace-pre-wrap">${esc((r.grader_detail.stdout||'')+(r.grader_detail.stderr?('\n--- stderr ---\n'+r.grader_detail.stderr):''))}</pre></details>`:''}`:''}
-          </div>`).join('')}
+          ${trs.map(r=>{
+            const score=eff(r),isOverride=r.override_score!=null,ok=effPassed(r);
+            return `<div class="border-t border-surface-300/50 pt-2">
+              <div class="flex items-center gap-2 text-[10px]">
+                <span class="text-gray-400">Repeat ${r.repeat_index+1}</span>
+                <span class="${ok?'text-green-400':'text-red-400'}">${fmtPct(score)}</span>
+                ${isOverride?'<span class="text-[9px] text-purple-300">override</span>':''}
+                ${r.error?`<span class="text-red-400">${esc(r.error)}</span>`:''}
+                ${r.error?'':`<button onclick="showOverrideModal('${r.id}')" class="ml-auto text-[9px] text-cyan-400 hover:text-cyan-300">Override</button>`}
+              </div>
+              ${isOverride&&r.override_note?`<div class="text-[10px] text-purple-300 mt-1">Note: ${esc(r.override_note)}</div>`:''}
+              <div class="text-xs text-gray-200 whitespace-pre-wrap mt-1">${esc(r.response||'—')}</div>
+              <div class="text-[10px] text-gray-500 mt-1">${esc((r.grader_detail&&r.grader_detail.reason)||'')}</div>
+              ${r.grader_detail&&r.grader_detail.judge_score!=null?`<div class="text-[10px] text-purple-400 mt-1">Judge ${r.grader_detail.judge_score}/${r.grader_detail.scale}${r.grader_detail.rationale?' · '+esc(r.grader_detail.rationale):''}</div>${(r.grader_detail.criteria_met||[]).length?`<div class="text-[10px] text-gray-500">Criteria: ${esc((r.grader_detail.criteria_met||[]).join('; '))}</div>`:''}`:''}
+              ${r.grader_detail&&r.grader_detail.tests_total!=null?`<div class="text-[10px] text-cyan-400 mt-1">Tests ${r.grader_detail.tests_passed}/${r.grader_detail.tests_total} passed${r.grader_detail.duration_ms!=null?' · '+r.grader_detail.duration_ms+' ms':''}${r.grader_detail.image?' · '+esc(r.grader_detail.image):''}</div>${(r.grader_detail.failures||[]).length?`<div class="text-[10px] text-red-400">${esc((r.grader_detail.failures||[]).map(f=>f.name+': '+f.error).join(' | '))}</div>`:''}${(r.grader_detail.stdout||r.grader_detail.stderr)?`<details class="mt-1"><summary class="text-[10px] text-gray-500 cursor-pointer">stdout / stderr</summary><pre class="text-[10px] text-gray-400 bg-surface-200 rounded p-2 overflow-x-auto whitespace-pre-wrap">${esc((r.grader_detail.stdout||'')+(r.grader_detail.stderr?('\n--- stderr ---\n'+r.grader_detail.stderr):''))}</pre></details>`:''}`:''}
+            </div>`;
+          }).join('')}
         </div>
       </details>`;
     }).join('');
     el.innerHTML=`<div class="bg-surface-200 border border-surface-300 rounded-xl p-4 space-y-3 fade-in">
-      <div class="flex items-center justify-between"><h3 class="text-sm font-semibold">Run ${esc(run.id)} · ${esc(run.model)}</h3><span class="text-[10px] text-gray-500">${esc(run.status)} · ${fmt(run.started_at)}</span></div>
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="text-sm font-semibold">Run ${esc(run.id)} · ${esc(run.model)}</h3>
+        <div class="flex items-center gap-2">
+          <span class="text-[10px] text-gray-500">${esc(run.status)} · ${fmt(run.started_at)}</span>
+          <a href="/api/eval/runs/${encodeURIComponent(run.id)}/export?format=json" class="px-2 py-1 text-[10px] bg-surface border border-surface-400 rounded hover:bg-surface-300">JSON</a>
+          <a href="/api/eval/runs/${encodeURIComponent(run.id)}/export?format=csv" class="px-2 py-1 text-[10px] bg-surface border border-surface-400 rounded hover:bg-surface-300">CSV</a>
+        </div>
+      </div>
       <div class="grid grid-cols-2 md:grid-cols-6 gap-2">${cards.map(c=>`<div class="bg-surface rounded-lg p-2 text-center"><div class="text-sm font-bold text-emerald-400">${c.v}</div><div class="text-[9px] text-gray-500">${c.l}</div></div>`).join('')}</div>
       <div class="text-[10px] text-gray-500">Suite ${esc(run.suite_key)} v${run.suite_version} · ${esc(run.weight_profile)} · temp ${run.temperature} · ${run.repeats} repeats · judge: ${esc(run.judge_model||'none')}${run.judge_model?(run.judge_model===run.model?' (self-judged)':''):' (deterministic graders only)'}</div>
-      <div class="text-[10px] text-gray-600">Expand a task to see its prompt, expected spec, response, and grader reason${run.judge_model?' (including the judge verdict)':''}.</div>
+      ${renderEvalComparison(cmp)}
+      <div class="text-[10px] text-gray-600">Expand a task to see its prompt, expected spec, response, and grader reason${run.judge_model?' (including the judge verdict)':''}. Use Override to record a human score.</div>
       <div class="space-y-2">${taskCards||'<p class="text-xs text-gray-500">No task results.</p>'}</div>
     </div>`;
     el.scrollIntoView({behavior:'smooth',block:'start'});

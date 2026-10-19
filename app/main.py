@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import os
 import time
@@ -11,7 +13,7 @@ from typing import Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -155,6 +157,11 @@ class EvalTaskCreate(BaseModel):
 
 class EvalTaskUpdate(EvalTaskCreate):
     id: str
+
+
+class EvalOverrideRequest(BaseModel):
+    score: float = Field(ge=0.0, le=1.0)
+    note: str = ""
 
 
 class EvalRunRequest(BaseModel):
@@ -1280,6 +1287,184 @@ async def get_eval_run(run_id: str):
 async def delete_eval_run(run_id: str):
     db.delete_eval_run(run_id)
     return {"ok": True}
+
+
+@app.post("/api/eval/task-results/{task_result_id}/override")
+async def override_eval_task(task_result_id: str, data: EvalOverrideRequest):
+    tr = db.get_eval_task_result(task_result_id)
+    if not tr:
+        raise HTTPException(404, "Eval task result not found")
+    db.set_eval_task_override(task_result_id, data.score, data.note)
+    run = await eval_runner.recompute_eval_run(tr.eval_run_id)
+    updated = db.get_eval_task_result(task_result_id)
+    return {
+        "task_result": asdict(updated),
+        "run": asdict(run) if run else None,
+    }
+
+
+@app.delete("/api/eval/task-results/{task_result_id}/override")
+async def clear_eval_task_override(task_result_id: str):
+    tr = db.get_eval_task_result(task_result_id)
+    if not tr:
+        raise HTTPException(404, "Eval task result not found")
+    db.clear_eval_task_override(task_result_id)
+    run = await eval_runner.recompute_eval_run(tr.eval_run_id)
+    updated = db.get_eval_task_result(task_result_id)
+    return {
+        "task_result": asdict(updated),
+        "run": asdict(run) if run else None,
+    }
+
+
+@app.get("/api/eval/runs/{run_id}/compare-previous")
+async def compare_previous_eval_run(run_id: str):
+    current = db.get_eval_run(run_id)
+    if not current:
+        raise HTTPException(404, "Eval run not found")
+    previous = db.get_previous_eval_run(run_id)
+    if not previous:
+        return {
+            "current": asdict(current),
+            "previous": None,
+            "delta": None,
+            "regressions": [],
+            "judge_model_changed": False,
+        }
+
+    tasks = {t.id: t for t in db.list_eval_tasks(current.suite_id)}
+    curr_results = db.list_eval_task_results(run_id)
+    prev_results = db.list_eval_task_results(previous.id)
+
+    def per_task(results):
+        grouped: dict[str, list[float]] = {}
+        for tr in results:
+            if tr.error:
+                continue
+            grouped.setdefault(tr.task_id, []).append(eval_runner.effective_score(tr))
+        return {tid: sum(scores) / len(scores) for tid, scores in grouped.items()}
+
+    def passed_tasks(results):
+        return {
+            tr.task_id for tr in results
+            if not tr.error and eval_runner.effective_passed(tr)
+        }
+
+    curr_scores = per_task(curr_results)
+    prev_scores = per_task(prev_results)
+    curr_passed = passed_tasks(curr_results)
+    prev_passed = passed_tasks(prev_results)
+
+    regressions = []
+    for task_id, curr_score in curr_scores.items():
+        if task_id not in prev_scores:
+            continue
+        prev_score = prev_scores[task_id]
+        delta = curr_score - prev_score
+        regressed = delta <= -0.2 or (task_id in prev_passed and task_id not in curr_passed)
+        if regressed:
+            task = tasks.get(task_id)
+            regressions.append({
+                "task_id": task_id,
+                "task_name": task.name if task else "",
+                "category": task.category if task else "",
+                "previous_score": round(prev_score, 4),
+                "current_score": round(curr_score, 4),
+                "delta": round(delta, 4),
+                "previous_passed": task_id in prev_passed,
+                "current_passed": task_id in curr_passed,
+            })
+
+    ca, pa = current.aggregate or {}, previous.aggregate or {}
+    cc, pc = ca.get("consistency"), pa.get("consistency")
+    delta = {
+        "quality_score": round(ca.get("quality_score", 0.0) - pa.get("quality_score", 0.0), 2),
+        "pass_at_k": round(ca.get("pass_at_k", 0.0) - pa.get("pass_at_k", 0.0), 4),
+        "consistency": (round(cc - pc, 4) if cc is not None and pc is not None else None),
+        "categories": {
+            cat: round(score - (pa.get("categories") or {}).get(cat, 0.0), 4)
+            for cat, score in (ca.get("categories") or {}).items()
+        },
+    }
+    return {
+        "current": asdict(current),
+        "previous": asdict(previous),
+        "delta": delta,
+        "regressions": regressions,
+        "judge_model_changed": current.judge_model != previous.judge_model,
+    }
+
+
+@app.get("/api/eval/runs/{run_id}/export")
+async def export_eval_run(run_id: str, format: str = Query(default="json")):
+    run = db.get_eval_run(run_id)
+    if not run:
+        raise HTTPException(404, "Eval run not found")
+    tasks = {t.id: t for t in db.list_eval_tasks(run.suite_id)}
+    results = db.list_eval_task_results(run_id)
+
+    if format.lower() == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "run_id", "model", "suite_key", "suite_version", "weight_profile",
+            "judge_model", "task_id", "task_name", "category", "grader",
+            "repeat_index", "score", "max_score", "normalized_score",
+            "effective_score", "passed", "effective_passed", "error",
+            "override_score", "override_note", "benchmark_result_id",
+        ])
+        for tr in results:
+            task = tasks.get(tr.task_id)
+            writer.writerow([
+                run.id, run.model, run.suite_key, run.suite_version,
+                run.weight_profile, run.judge_model, tr.task_id,
+                task.name if task else "", task.category if task else "",
+                task.grader if task else "", tr.repeat_index, tr.score,
+                tr.max_score, tr.normalized_score,
+                eval_runner.effective_score(tr), 1 if tr.passed else 0,
+                1 if eval_runner.effective_passed(tr) else 0,
+                tr.error, "" if tr.override_score is None else tr.override_score,
+                tr.override_note, tr.benchmark_result_id,
+            ])
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="eval-{run_id}.csv"'},
+        )
+
+    payload = {
+        "run": asdict(run),
+        "tasks": [asdict(t) for t in tasks.values()],
+        "results": [asdict(tr) for tr in results],
+    }
+    return Response(
+        content=json.dumps(payload, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="eval-{run_id}.json"'},
+    )
+
+
+@app.get("/api/eval/trends")
+async def eval_trends(
+    suite_id: str,
+    weight_profile: str | None = None,
+    suite_version: int | None = None,
+    model: str | None = None,
+    limit: int = 500,
+):
+    suite = db.get_eval_suite(suite_id)
+    if not suite:
+        raise HTTPException(404, "Suite not found")
+    profile = weight_profile or suite.weights_profile
+    version = suite_version if suite_version is not None else suite.version
+    points = db.get_eval_trends(suite.id, profile, version, model, limit)
+    return {
+        "suite_id": suite.id,
+        "suite_key": suite.key,
+        "suite_version": version,
+        "weight_profile": profile,
+        "points": points,
+    }
 
 
 @app.get("/api/eval/leaderboard")
