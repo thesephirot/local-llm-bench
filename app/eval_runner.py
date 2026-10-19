@@ -13,13 +13,12 @@ import asyncio
 import datetime
 import json
 import logging
-import shutil
 import statistics
-import subprocess
-import time
 from dataclasses import asdict
 
+from . import code_runner
 from . import database as db
+from .code_runner import CodeRunnerError, docker_available, docker_image_available
 from .graders import PASS_THRESHOLD, GradeContext, grade
 from .judge import JudgeClient, JudgeError
 from .models import EvalRun, EvalTask, EvalTaskResult
@@ -30,30 +29,6 @@ logger = logging.getLogger(__name__)
 _ACTIVE_EVALS: dict[str, dict] = {}
 _CANCEL_EVENTS: dict[str, asyncio.Event] = {}
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
-
-_DOCKER_CACHE: dict[str, float | bool | None] = {"value": None, "checked_at": 0.0}
-_DOCKER_CACHE_TTL_S = 30.0
-
-
-def docker_available() -> bool:
-    """Probe Docker once per TTL. Coding tasks are skipped without it."""
-    now = time.monotonic()
-    cached = _DOCKER_CACHE["value"]
-    if cached is not None and now - float(_DOCKER_CACHE["checked_at"]) < _DOCKER_CACHE_TTL_S:
-        return bool(cached)
-    value = False
-    if shutil.which("docker"):
-        try:
-            proc = subprocess.run(
-                ["docker", "info"], capture_output=True, timeout=5, check=False
-            )
-            value = proc.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            value = False
-    _DOCKER_CACHE["value"] = value
-    _DOCKER_CACHE["checked_at"] = now
-    return value
-
 
 def _task_result_dict(tr: EvalTaskResult, task: EvalTask) -> dict:
     d = asdict(tr)
@@ -225,15 +200,29 @@ async def _execute_eval(
                 current_task_index=task_index, current_task=task.name
             )
 
-            if task.requires_docker and not docker_ok:
+            needs_code = task.grader == "code_tests"
+            if (task.requires_docker or needs_code) and not docker_ok:
                 tr = EvalTaskResult(
                     eval_run_id=run.id, task_id=task.id, repeat_index=0,
-                    error="docker_unavailable", execution_backend="none",
+                    error="docker_unavailable",
+                    execution_backend="docker" if needs_code else "none",
                 )
                 await db._db_sync(db.save_eval_task_result, tr)
                 results.append(tr)
                 yield ("task_result", _task_result_dict(tr, task))
                 continue
+
+            if needs_code:
+                image_ok = await asyncio.to_thread(docker_image_available)
+                if not image_ok:
+                    tr = EvalTaskResult(
+                        eval_run_id=run.id, task_id=task.id, repeat_index=0,
+                        error="docker_image_missing", execution_backend="docker",
+                    )
+                    await db._db_sync(db.save_eval_task_result, tr)
+                    results.append(tr)
+                    yield ("task_result", _task_result_dict(tr, task))
+                    continue
 
             needs_judge = task.grader == "llm_judge"
             if needs_judge and judge_client is None:
@@ -331,7 +320,12 @@ async def _execute_eval(
                         if br.time_to_first_token_ms:
                             ttft_values.append(float(br.time_to_first_token_ms))
                         try:
-                            if needs_judge:
+                            if needs_code:
+                                tr.execution_backend = "docker"
+                                gr = await asyncio.to_thread(
+                                    code_runner.run_tests, task, br.response
+                                )
+                            elif needs_judge:
                                 tr.execution_backend = "judge"
                                 gr = await judge_client.grade(task, br.response)
                             else:
@@ -346,6 +340,9 @@ async def _execute_eval(
                         except JudgeError as e:
                             tr.execution_backend = "judge"
                             tr.error = f"judge_error: {e}"
+                        except CodeRunnerError as e:
+                            tr.execution_backend = "docker"
+                            tr.error = f"code_error: {e}"
                         except Exception as e:
                             logger.exception("Grader failed for task %s", task.id)
                             tr.error = f"grader_error: {type(e).__name__}: {e}"

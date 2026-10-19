@@ -185,7 +185,7 @@ def test_registry_contains_all_sync_graders():
         "exact_match", "contains_all", "regex", "numeric", "multiple_choice",
         "json_schema", "list_match", "keyword_f1", "refusal_check",
     }
-    assert SUPPORTED_GRADERS == set(GRADERS) | {"llm_judge"}
+    assert SUPPORTED_GRADERS == set(GRADERS) | {"llm_judge", "code_tests"}
 
 
 def test_unknown_grader_raises():

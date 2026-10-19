@@ -72,6 +72,7 @@ uv run pytest
 - **Chain benchmarks** — run multiple swap configs sequentially with live SSE progress tracking
 - **Quality benchmarks** — versioned graded suites, deterministic graders, per-capability quality scores, pass@k, consistency, and a Quality tab with leaderboard + drill-down
 - **LLM-as-judge grading** — flag an endpoint as a judge, score open-ended tasks against a rubric, and pin the judge model per run
+- **Docker-only code execution** — grade generated Python against hidden unit tests inside a locked-down container; coding tasks are skipped when Docker is unavailable
 - **Error classification** — HTTP errors, timeouts, and network failures are categorized automatically
 - **CLI entry point** — run `llm-bench` after installation to start the dashboard directly
 - **Start script** — `./start.sh` bootstraps dependencies and launches the server (foreground or `--bg`)
@@ -284,7 +285,7 @@ Speed runs answer "how fast?"; quality runs answer "how good?". Quality is an ad
 
 ### Concepts
 
-- **Suite** — a versioned bundle of tasks with per-category weight profiles (`equal`, `coding-heavy`). Two suites are seeded: `starter-v1` (15 deterministic tasks across instruction following, knowledge, reasoning, structured output, multilingual, long context, and safety) and `judge-blueprint-v1` (one `llm_judge` task demonstrating rubric-based grading).
+- **Suite** — a versioned bundle of tasks with per-category weight profiles (`equal`, `coding-heavy`). Three suites are seeded: `starter-v1` (15 deterministic tasks across instruction following, knowledge, reasoning, structured output, multilingual, long context, and safety), `judge-blueprint-v1` (one `llm_judge` task demonstrating rubric-based grading), and `coding-v1` (five Docker-only Python coding tasks graded by hidden unit tests).
 - **Task** — one or more prompt steps, a capability category, a grader, and an expected spec/rubric.
 - **Run** — one model × one suite × N repeats (default 3, temperature 0). Each repeat is generated through the normal streaming path, graded, and persisted.
 
@@ -296,7 +297,31 @@ Deterministic graders are pure functions: `exact_match`, `contains_all`, `regex`
 
 `llm_judge` scores open-ended responses against a rubric using a **separately configured judge endpoint/model**. Mark an endpoint as a judge in the endpoint editor, then select the judge endpoint and model in the Quality run controls. The judge is called at temperature 0 and asked for strict JSON (`score` 1–5, `criteria_met`, `rationale`); one repair retry is attempted on invalid JSON. The judge model is recorded on the run and shown on the quality card; the leaderboard warns when runs use different judge models. The UI warns and asks for confirmation when the same endpoint/model is selected as both candidate and judge (self-judging), which is useful as a smoke test but not an independent verdict. Judge failures are excluded from scoring and reported as `errors`.
 
-Docker-only code execution is a later phase; Docker-dependent tasks are skipped (not scored) when Docker is unavailable.
+`code_tests` grades generated Python against hidden unit tests inside a short-lived Docker container. Docker is the security boundary — code is never executed on the host. Tasks are skipped (not scored) when Docker or the runner image is unavailable.
+
+### Code execution
+
+Prerequisites:
+
+```bash
+docker pull python:3.11-slim
+```
+
+Override the image with `LLM_BENCH_DOCKER_IMAGE`. The runner uses:
+
+```
+--network none --read-only --cap-drop ALL --security-opt no-new-privileges
+--pids-limit 128 --memory 512m --memory-swap 512m --cpus 1
+--user 65534:65534 --tmpfs /tmp:rw,noexec,nosuid,size=16m
+-v <tempdir>:/src:ro
+```
+
+- Hidden tests are plain Python `test_*` functions using stdlib assertions (no network, no pip).
+- Partial credit: score = passed tests / total tests; a task passes only when all tests pass.
+- Per-task timeout (default 20 s) kills the container.
+- Docker/image failures are reported as task errors and excluded from scoring; candidate crashes/test failures count as task failures.
+
+> **Security note:** Docker's daemon is root-equivalent. Use rootless Docker where possible. The container limits above reduce risk but do not eliminate kernel-level escape risk — only run models you trust enough to execute untrusted code.
 
 ### Scoring
 
@@ -312,7 +337,7 @@ Failed generations are excluded from scoring and reported as `errors`; tasks wit
 
 ### Quality tab
 
-The **Quality** tab provides suite/task editing, run controls, a sortable leaderboard, a radar chart of category scores, a **Recent Runs** list (every run for the selected suite — the leaderboard intentionally shows only the latest run per model), and a per-task drill-down showing the prompt, expected spec, actual response, score, grader reason, and, for `llm_judge` tasks only, the judge score, rationale, and criteria met. Deterministic tasks show their grader reason instead. If a suite has no `llm_judge` tasks, the run controls note that the judge selection is unused; use **+ Judge task** to add one. Eval-created benchmark rows use `source='eval'` and are excluded from History, Dashboard, and Trends by default; pass `include_eval=true` to `/api/results` or `/api/history` to include them.
+The **Quality** tab provides suite/task editing, run controls, a sortable leaderboard, a radar chart of category scores, a **Recent Runs** list (every run for the selected suite — the leaderboard intentionally shows only the latest run per model), compact live progress (one row per task with name, repeat count, and status; expand **Show details** for the per-repeat log), and a per-task drill-down showing the prompt, expected spec, actual response, score, grader reason, and, for `llm_judge` tasks only, the judge score, rationale, and criteria met. Deterministic tasks show their grader reason instead. If a suite has no `llm_judge` tasks, the run controls note that the judge selection is unused; use **+ Judge task** to add one. Eval-created benchmark rows use `source='eval'` and are excluded from History, Dashboard, and Trends by default; pass `include_eval=true` to `/api/results` or `/api/history` to include them.
 
 ## Query Parameters
 

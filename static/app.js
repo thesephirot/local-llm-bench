@@ -2,6 +2,7 @@
 let presets={},running=false,sortCol='created_at',sortDir='desc',allResults=[],chartInstances={},allChainConfigs=[],compareSelected=[],chainSelected=new Set(),chainCfgSelected=[];
 let presetSteps=[];  // steps editor state
 let evalSuites=[],evalCaps=null,evalTasks=[],evalRuns=[],evalTaskSteps=[''],evalRadar=null,evalRunning=false;
+let evalProgressTasks=[],evalProgressLog=[],evalProgressMeta='',evalProgressFinished=false,evalProgressDetailsOpen=false;
 const $=s=>document.getElementById(s);
 const esc=s=>{const d=document.createElement('div');d.textContent=s;return d.innerHTML};
 const fmt=d=>d?new Date(d).toLocaleString():'—';
@@ -452,7 +453,7 @@ async function loadQuality(){
       </div>
       <div id="evalRunDetail"></div>
       <div class="bg-surface-200 border border-surface-300 rounded-xl overflow-hidden">
-        <div class="px-4 py-3 border-b border-surface-300 flex items-center justify-between"><h3 class="text-xs font-semibold text-gray-400 uppercase">Suite Tasks</h3><div class="flex gap-3"><button onclick="showEvalTaskModal('llm_judge')" class="text-purple-400 hover:text-purple-300 text-xs">+ Judge task</button><button onclick="showEvalTaskModal()" class="text-cyan-400 hover:text-cyan-300 text-xs">+ Task</button></div></div>
+        <div class="px-4 py-3 border-b border-surface-300 flex items-center justify-between"><h3 class="text-xs font-semibold text-gray-400 uppercase">Suite Tasks</h3><div class="flex gap-3"><button onclick="showEvalTaskModal('code_tests')" class="text-cyan-400 hover:text-cyan-300 text-xs">+ Code task</button><button onclick="showEvalTaskModal('llm_judge')" class="text-purple-400 hover:text-purple-300 text-xs">+ Judge task</button><button onclick="showEvalTaskModal()" class="text-gray-400 hover:text-gray-300 text-xs">+ Task</button></div></div>
         <div id="evalTaskList" class="p-3"></div>
       </div>
     </div>`;
@@ -472,9 +473,16 @@ async function loadQuality(){
 function renderEvalCapabilities(caps){
   const el=$('evalCapBanner');if(!el)return;
   const docker=!!caps.docker_available;
-  el.className=`rounded-lg border px-4 py-2 text-xs ${docker?'border-green-800/50 bg-green-900/20 text-green-300':'border-amber-800/50 bg-amber-900/20 text-amber-300'}`;
+  const image=caps.docker_image||'python:3.11-slim';
+  const imageOk=!!caps.docker_image_available;
+  const ready=docker&&imageOk;
+  let msg;
+  if(!docker)msg='⚠ Docker unavailable — coding tasks will be skipped (not scored).';
+  else if(!imageOk)msg=`⚠ Docker running, but image ${image} is missing — run docker pull ${image}. Coding tasks will be skipped.`;
+  else msg=`🐳 Docker ready · ${image}`;
+  el.className=`rounded-lg border px-4 py-2 text-xs ${ready?'border-green-800/50 bg-green-900/20 text-green-300':'border-amber-800/50 bg-amber-900/20 text-amber-300'}`;
   const judges=(caps.judge_endpoints||[]).length;
-  el.innerHTML=`<span>${docker?'🐳 Docker available — Docker-dependent tasks can run.':'⚠ Docker unavailable — Docker-dependent tasks will be skipped (not scored).'}</span><span class="ml-3 text-gray-500">Graders: ${(caps.graders||[]).length} · Judge: ${judges?judges+' endpoint(s)':'not configured'}</span>`;
+  el.innerHTML=`<span>${esc(msg)}</span><span class="ml-3 text-gray-500">Graders: ${(caps.graders||[]).length} · Judge: ${judges?judges+' endpoint(s)':'not configured'}</span>`;
 }
 
 async function loadEvalModels(){
@@ -675,6 +683,7 @@ async function showEvalRun(runId){
             <div class="text-xs text-gray-200 whitespace-pre-wrap mt-1">${esc(r.response||'—')}</div>
             <div class="text-[10px] text-gray-500 mt-1">${esc((r.grader_detail&&r.grader_detail.reason)||'')}</div>
             ${r.grader_detail&&r.grader_detail.judge_score!=null?`<div class="text-[10px] text-purple-400 mt-1">Judge ${r.grader_detail.judge_score}/${r.grader_detail.scale}${r.grader_detail.rationale?' · '+esc(r.grader_detail.rationale):''}</div>${(r.grader_detail.criteria_met||[]).length?`<div class="text-[10px] text-gray-500">Criteria: ${esc((r.grader_detail.criteria_met||[]).join('; '))}</div>`:''}`:''}
+            ${r.grader_detail&&r.grader_detail.tests_total!=null?`<div class="text-[10px] text-cyan-400 mt-1">Tests ${r.grader_detail.tests_passed}/${r.grader_detail.tests_total} passed${r.grader_detail.duration_ms!=null?' · '+r.grader_detail.duration_ms+' ms':''}${r.grader_detail.image?' · '+esc(r.grader_detail.image):''}</div>${(r.grader_detail.failures||[]).length?`<div class="text-[10px] text-red-400">${esc((r.grader_detail.failures||[]).map(f=>f.name+': '+f.error).join(' | '))}</div>`:''}${(r.grader_detail.stdout||r.grader_detail.stderr)?`<details class="mt-1"><summary class="text-[10px] text-gray-500 cursor-pointer">stdout / stderr</summary><pre class="text-[10px] text-gray-400 bg-surface-200 rounded p-2 overflow-x-auto whitespace-pre-wrap">${esc((r.grader_detail.stdout||'')+(r.grader_detail.stderr?('\n--- stderr ---\n'+r.grader_detail.stderr):''))}</pre></details>`:''}`:''}
           </div>`).join('')}
         </div>
       </details>`;
@@ -690,19 +699,88 @@ async function showEvalRun(runId){
   }catch(e){el.innerHTML=`<p class="text-red-400 text-xs">${esc(e.message)}</p>`}
 }
 
+function initEvalProgress(){
+  evalProgressTasks=[];evalProgressLog=[];evalProgressMeta='Starting…';
+  evalProgressFinished=false;evalProgressDetailsOpen=false;
+  $('evalProgress').innerHTML=`<div class="flex items-center justify-between gap-2">
+    <div id="evalProgressSummary" class="text-xs text-gray-400"></div>
+    <button id="evalProgressToggle" onclick="toggleEvalProgressDetails()" class="text-[10px] text-cyan-400 hover:text-cyan-300 shrink-0">Show details</button>
+  </div>
+  <div id="evalProgressTasks" class="mt-1 space-y-0.5"></div>
+  <div id="evalProgressLog" class="hidden mt-1 max-h-40 overflow-y-auto text-[10px] text-gray-500 font-mono"></div>`;
+  renderEvalProgress();
+}
+
+function pushEvalProgressLog(line){
+  evalProgressLog.push(line);
+  if(evalProgressLog.length>200)evalProgressLog.shift();
+}
+
+function getEvalProgressTask(taskId,name,index,total){
+  let t=evalProgressTasks.find(x=>x.task_id===taskId);
+  if(!t){
+    t={task_id:taskId,index:typeof index==='number'?index:evalProgressTasks.length,
+       name:name||'',total:total||1,done:0,scores:[],errors:0,failed:0};
+    evalProgressTasks.push(t);
+    evalProgressTasks.sort((a,b)=>a.index-b.index);
+  }else{
+    if(name)t.name=name;
+    if(typeof index==='number')t.index=index;
+    if(total)t.total=total;
+  }
+  return t;
+}
+
+function renderEvalProgress(){
+  const sum=$('evalProgressSummary');if(sum)sum.innerHTML=evalProgressMeta;
+  const tasks=$('evalProgressTasks');
+  if(tasks){
+    tasks.innerHTML=evalProgressTasks.length?evalProgressTasks.map(t=>{
+      const done=t.done||0,total=t.total||1;
+      const avg=t.scores.length?t.scores.reduce((a,b)=>a+b,0)/t.scores.length:0;
+      let icon,status,cls;
+      const skipped=['docker_unavailable','docker_image_missing','judge_unavailable'].includes(t.lastError);
+      if(t.errors&&skipped){icon='⏸';status='skipped';cls='text-gray-500'}
+      else if(t.errors){icon='✗';status='error';cls='text-red-400'}
+      else if(done<total&&!evalProgressFinished){icon='▶';status='running';cls='text-cyan-400'}
+      else if(done<total&&evalProgressFinished){icon='⏸';status='stopped';cls='text-gray-500'}
+      else if(t.failed){icon='✗';status=fmtPct(avg);cls='text-amber-400'}
+      else{icon='✓';status=fmtPct(avg);cls='text-green-400'}
+      return `<div class="flex items-center gap-2 text-[10px] py-0.5">
+        <span class="${cls} w-3 shrink-0">${icon}</span>
+        <span class="flex-1 truncate text-gray-300">${esc(t.name)}</span>
+        <span class="text-gray-500 shrink-0">${done}/${total}</span>
+        <span class="${cls} w-16 text-right shrink-0">${status}</span>
+      </div>`;
+    }).join(''):'<div class="text-[10px] text-gray-600">Waiting for first task…</div>';
+  }
+  const log=$('evalProgressLog');
+  if(log){
+    log.classList.toggle('hidden',!evalProgressDetailsOpen);
+    log.innerHTML=evalProgressLog.map(l=>`<div>${esc(l)}</div>`).join('');
+    log.scrollTop=log.scrollHeight;
+  }
+  const btn=$('evalProgressToggle');
+  if(btn)btn.textContent=evalProgressDetailsOpen?'Hide details':'Show details';
+}
+
+function toggleEvalProgressDetails(){
+  evalProgressDetailsOpen=!evalProgressDetailsOpen;
+  renderEvalProgress();
+}
+
 async function runEval(){
   if(evalRunning)return;
   const suiteId=$('evalSuite')?.value,epId=$('evalEndpoint')?.value,model=$('evalModel')?.value;
   if(!suiteId||!epId||!model){alert('Pick a suite, endpoint and model first.');return}
   evalRunning=true;const btn=$('btnRunEval');if(btn){btn.disabled=true;btn.textContent='Running…'}
-  const prog=$('evalProgress');
-  prog.innerHTML='<span class="inline-block w-3 h-3 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin"></span> Starting eval…';
   const judgeEp=$('evalJudgeEndpoint')?.value||'',judgeModel=$('evalJudgeModel')?.value||'';
   if(evalTasks.some(t=>t.grader==='llm_judge')&&(!judgeEp||!judgeModel)){alert('This suite contains llm_judge tasks. Select a judge endpoint and judge model.');evalRunning=false;if(btn){btn.disabled=false;btn.textContent='Run Eval'}return}
   if(judgeEp&&judgeModel&&judgeEp===epId&&judgeModel===model){
     if(!confirm('Self-judge: the same endpoint and model will grade its own answer. Continue?')){evalRunning=false;if(btn){btn.disabled=false;btn.textContent='Run Eval'}return}
   }
   const body={suite_id:suiteId,endpoint_id:epId,model,repeats:parseInt($('evalRepeats').value)||3,temperature:parseFloat($('evalTemp').value)||0,max_tokens:parseInt($('evalMaxTokens').value)||2048,weight_profile:$('evalProfile').value||'equal',judge_endpoint_id:judgeEp,judge_model:judgeModel};
+  initEvalProgress();
   try{
     const resp=await fetch('/api/eval/run?stream=true',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!resp.ok)throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
@@ -718,23 +796,41 @@ async function runEval(){
         if(!eventType||!dataStr)continue;
         let data;try{data=JSON.parse(dataStr)}catch(e){continue}
         if(eventType==='start'){
-          prog.innerHTML=`<span class="text-emerald-400">Run ${esc(data.run_id)}</span> · ${data.total_tasks} tasks × ${data.repeats} repeats · Docker ${data.docker_available?'available':'unavailable'}`;
+          evalProgressMeta=`<span class="text-emerald-400">Run ${esc(data.run_id)}</span> · ${data.total_tasks} tasks × ${data.repeats} repeats · Docker ${data.docker_available?'available':'unavailable'}`;
+          pushEvalProgressLog(`start · ${data.total_tasks} tasks × ${data.repeats} repeats · Docker ${data.docker_available?'available':'unavailable'}`);
         }else if(eventType==='task_start'){
-          prog.innerHTML+=`<div class="mt-1 text-[10px] text-gray-400">▶ ${esc(data.name)} (${data.task_index+1}/${data.total_tasks})</div>`;
+          getEvalProgressTask(data.task_id,data.name,data.task_index,data.repeats);
+          pushEvalProgressLog(`▶ ${data.name} (${data.task_index+1}/${data.total_tasks})`);
         }else if(eventType==='task_result'){
-          const s=data.error?`<span class="text-red-400">${esc(data.error)}</span>`:`<span class="${data.passed?'text-green-400':'text-amber-400'}">${fmtPct(data.normalized_score)}</span>`;
-          prog.innerHTML+=`<div class="text-[10px] text-gray-500">✓ ${esc(data.task_name)} · repeat ${data.repeat_index+1} · ${s}</div>`;
+          const t=getEvalProgressTask(data.task_id,data.task_name,undefined,undefined);
+          t.done=Math.max(t.done||0,(data.repeat_index||0)+1);
+          if(data.error){
+            t.errors=(t.errors||0)+1;
+            t.lastError=data.error;
+          }else{
+            t.scores.push(Number(data.normalized_score)||0);
+            if(data.passed)t.passed=(t.passed||0)+1;else t.failed=(t.failed||0)+1;
+          }
+          const sText=data.error?data.error:fmtPct(data.normalized_score);
+          pushEvalProgressLog(`✓ ${data.task_name} · repeat ${data.repeat_index+1} · ${sText}`);
         }else if(eventType==='complete'){
-          prog.innerHTML+=`<div class="mt-1 text-emerald-400">Complete · quality ${fmtDec(data.aggregate&&data.aggregate.quality_score,1)} · ${(data.aggregate&&data.aggregate.tasks_graded)||0} graded · ${(data.aggregate&&data.aggregate.tasks_skipped)||0} skipped</div>`;
+          evalProgressFinished=true;
+          const a=data.aggregate||{};
+          evalProgressMeta+=` · <span class="text-emerald-400">Complete</span> · quality ${fmtDec(a.quality_score,1)} · ${a.tasks_graded||0} graded · ${a.tasks_skipped||0} skipped`;
+          pushEvalProgressLog(`Complete · quality ${fmtDec(a.quality_score,1)} · ${a.tasks_graded||0} graded · ${a.tasks_skipped||0} skipped`);
+          renderEvalProgress();
           await loadEvalSuiteData();
           if(data.run_id)await showEvalRun(data.run_id);
         }else if(eventType==='error'){
-          prog.innerHTML+=`<div class="text-red-400 mt-1">Error: ${esc(data.message)}</div>`;
+          pushEvalProgressLog(`Error: ${data.message}`);
         }
+        renderEvalProgress();
       }
     }
-  }catch(e){prog.innerHTML+=`<div class="text-red-400 mt-1">${esc(e.message)}</div>`}
-  finally{evalRunning=false;if(btn){btn.disabled=false;btn.textContent='Run Eval'}}
+  }catch(e){
+    pushEvalProgressLog(`Error: ${e.message}`);
+    renderEvalProgress();
+  }finally{evalRunning=false;if(btn){btn.disabled=false;btn.textContent='Run Eval'}}
 }
 
 // Suite editor
@@ -777,6 +873,21 @@ function populateEvalTaskSelects(){
   cat.innerHTML=EVAL_CATEGORIES.map(c=>`<option value="${c}">${c.replace(/_/g,' ')}</option>`).join('');
   const graders=(evalCaps&&evalCaps.graders)||['exact_match','contains_all','regex','numeric','multiple_choice','json_schema','list_match','keyword_f1','refusal_check'];
   gr.innerHTML=graders.map(g=>`<option value="${g}">${g}</option>`).join('');
+  gr.onchange=onEvalTaskGraderChange;
+}
+
+function onEvalTaskGraderChange(){
+  const g=$('evalTaskGrader').value;
+  if(g==='code_tests'){
+    $('evalTaskDocker').checked=true;
+    const cur=$('evalTaskExpected').value.trim();
+    if(!cur||cur==='{}'){
+      $('evalTaskExpected').value=JSON.stringify({
+        language:'python',entrypoint:'',timeout_s:20,
+        tests:'def test_example():\n    assert True'
+      },null,2);
+    }
+  }
 }
 
 function showEvalTaskModal(grader=''){
@@ -785,7 +896,8 @@ function showEvalTaskModal(grader=''){
   $('evalTaskId').value='';$('evalTaskSuiteId').value=suiteId;$('evalTaskName').value='';
   $('evalTaskExpected').value='{}';$('evalTaskRubric').value='';$('evalTaskWeight').value='1';$('evalTaskMaxScore').value='1';$('evalTaskTimeout').value='120';
   $('evalTaskDocker').checked=false;$('evalTaskEnabled').checked=true;
-  populateEvalTaskSelects();$('evalTaskCategory').value='reasoning';$('evalTaskGrader').value=grader||'numeric';
+  populateEvalTaskSelects();$('evalTaskCategory').value=grader==='code_tests'?'coding':'reasoning';$('evalTaskGrader').value=grader||'numeric';
+  if(grader==='code_tests')onEvalTaskGraderChange();
   evalTaskSteps=[''];renderEvalTaskSteps();
 }
 

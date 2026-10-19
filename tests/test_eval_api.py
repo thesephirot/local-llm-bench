@@ -174,11 +174,15 @@ def test_capabilities(client):
     assert isinstance(body["docker_available"], bool)
     assert set(body["graders"]) == {
         "exact_match", "contains_all", "regex", "numeric", "multiple_choice",
-        "json_schema", "list_match", "keyword_f1", "refusal_check", "llm_judge",
+        "json_schema", "list_match", "keyword_f1", "refusal_check",
+        "llm_judge", "code_tests",
     }
     assert "equal" in body["weight_profiles"]
     assert body["judge_endpoints"] == []
     assert body["phases"]["judge"] is True
+    assert body["phases"]["code_execution"] is True
+    assert body["docker_image"]
+    assert isinstance(body["docker_image_available"], bool)
 
 
 def test_starter_suite_seeded_and_idempotent(client):
@@ -643,3 +647,98 @@ def test_judge_blueprint_run_with_same_model(client, eval_server, judge_server):
     assert verdict["judge_model"] == model
     assert verdict["judge_score"] == 5.0
     assert verdict["rationale"] == "Accurate and concise."
+
+
+# ── Phase 3: coding suite (Docker-only) ────────────────────
+
+def test_coding_suite_seeded_idempotently(client):
+    suites = client.get("/api/eval/suites").json()
+    coding = [s for s in suites if s["key"] == "coding-v1"]
+    assert len(coding) == 1
+
+    tasks = client.get(f"/api/eval/suites/{coding[0]['id']}/tasks").json()
+    assert len(tasks) == 5
+    assert all(t["grader"] == "code_tests" for t in tasks)
+    assert all(t["requires_docker"] for t in tasks)
+    assert all(t["category"] == "coding" for t in tasks)
+    assert all(t["expected"]["language"] == "python" for t in tasks)
+    assert all(t["expected"]["tests"].strip() for t in tasks)
+
+    db.init_db()
+    suites = client.get("/api/eval/suites").json()
+    assert len([s for s in suites if s["key"] == "coding-v1"]) == 1
+    assert len(client.get(f"/api/eval/suites/{coding[0]['id']}/tasks").json()) == 5
+
+
+def test_code_task_validation_and_docker_flag(client):
+    suite = _make_suite(client)
+
+    no_tests = client.post(f"/api/eval/suites/{suite['id']}/tasks", json={
+        "name": "No tests", "prompt": "x", "category": "coding",
+        "grader": "code_tests", "expected": {"language": "python", "tests": ""},
+    })
+    assert no_tests.status_code == 400
+
+    js = client.post(f"/api/eval/suites/{suite['id']}/tasks", json={
+        "name": "JS", "prompt": "x", "category": "coding",
+        "grader": "code_tests",
+        "expected": {"language": "javascript", "tests": "assert(true)"},
+    })
+    assert js.status_code == 400
+
+    ok = client.post(f"/api/eval/suites/{suite['id']}/tasks", json={
+        "name": "OK", "prompt": "x", "category": "coding",
+        "grader": "code_tests",
+        "expected": {"language": "python", "tests": "def test_a():\n    assert True"},
+        "requires_docker": False,
+    })
+    assert ok.status_code == 200
+    assert ok.json()["requires_docker"] is True
+
+
+def test_coding_suite_skipped_when_docker_unavailable(client, eval_server, monkeypatch):
+    from app import eval_runner
+
+    coding = next(s for s in client.get("/api/eval/suites").json()
+                  if s["key"] == "coding-v1")
+    ep = _make_endpoint(client, eval_server)
+    monkeypatch.setattr(eval_runner, "docker_available", lambda: False)
+
+    body = _run(client, coding["id"], ep["id"]).json()
+    assert body["status"] == "complete"
+    assert body["aggregate"]["tasks_graded"] == 0
+    assert body["aggregate"]["tasks_skipped"] == 5
+    assert body["aggregate"]["quality_score"] == 0.0
+    assert all(r["error"] == "docker_unavailable" for r in body["results"])
+    assert all(r["execution_backend"] == "docker" for r in body["results"])
+
+
+def test_code_task_run_with_mocked_docker(client, eval_server, monkeypatch):
+    from app import code_runner, eval_runner
+    from app.graders import GradeResult
+
+    monkeypatch.setattr(eval_runner, "docker_available", lambda: True)
+    monkeypatch.setattr(eval_runner, "docker_image_available", lambda image=None: True)
+    monkeypatch.setattr(code_runner, "docker_image_available", lambda image=None: True)
+
+    def fake_run_tests(task, response, image=None):
+        return GradeResult(
+            score=1.0, max_score=1.0, passed=True,
+            detail={"reason": "all tests passed", "tests_total": 2,
+                    "tests_passed": 2, "tests_failed": 0, "failures": [],
+                    "isolation": "docker"},
+        )
+
+    monkeypatch.setattr(code_runner, "run_tests", fake_run_tests)
+
+    ep = _make_endpoint(client, eval_server)
+    suite = _make_suite(client)
+    _add_task(client, suite["id"], "Fib", "code_tests",
+              {"language": "python", "tests": "def test_a():\n    assert True"},
+              prompt="Write fibonacci", category="coding")
+    _EvalLLMHandler.responses = ["def fibonacci(n): return n"]
+
+    body = _run(client, suite["id"], ep["id"]).json()
+    assert body["aggregate"]["quality_score"] == 100.0
+    assert body["results"][0]["execution_backend"] == "docker"
+    assert body["results"][0]["grader_detail"]["tests_total"] == 2

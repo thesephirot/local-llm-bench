@@ -24,6 +24,7 @@ from .models import (
     EvalSuite, EvalTask,
 )
 from . import database as db
+from . import code_runner
 from . import eval_runner
 from .graders import SUPPORTED_GRADERS
 
@@ -1013,6 +1014,13 @@ def _normalize_task_payload(data) -> tuple[list[str], str]:
         raise HTTPException(400, "Task must have at least one prompt step")
     if data.grader not in SUPPORTED_GRADERS:
         raise HTTPException(400, f"Unknown or unimplemented grader: {data.grader}")
+    if data.grader == "code_tests":
+        expected = data.expected or {}
+        if not str(expected.get("tests") or "").strip():
+            raise HTTPException(400, "code_tests tasks require expected.tests")
+        language = str(expected.get("language", "python")).lower()
+        if language not in ("python", "py"):
+            raise HTTPException(400, "Only Python code tasks are supported")
     return steps, steps[0]
 
 
@@ -1026,15 +1034,19 @@ def _validated_weights(weights: dict, profile: str) -> dict:
 @app.get("/api/eval/capabilities")
 async def eval_capabilities():
     docker_ok = await asyncio.to_thread(eval_runner.docker_available)
+    image = code_runner.DEFAULT_IMAGE
+    image_ok = await asyncio.to_thread(code_runner.docker_image_available, image)
     return {
         "docker_available": docker_ok,
+        "docker_image": image,
+        "docker_image_available": image_ok,
         "graders": sorted(SUPPORTED_GRADERS),
         "weight_profiles": list(db.DEFAULT_WEIGHTS.keys()),
         "judge_endpoints": [
             {"id": ep.id, "name": ep.name, "base_url": ep.base_url}
             for ep in db.list_judge_endpoints()
         ],
-        "phases": {"judge": True, "code_execution": False},  # code execution: Phase 3
+        "phases": {"judge": True, "code_execution": True},
     }
 
 
@@ -1117,7 +1129,7 @@ async def create_eval_task(suite_id: str, data: EvalTaskCreate):
         weight=data.weight,
         max_score=data.max_score,
         timeout_s=data.timeout_s,
-        requires_docker=data.requires_docker,
+        requires_docker=True if data.grader == "code_tests" else data.requires_docker,
         enabled=data.enabled,
     )
     return db.save_eval_task(task)
@@ -1142,7 +1154,7 @@ async def update_eval_task(task_id: str, data: EvalTaskUpdate):
         weight=data.weight,
         max_score=data.max_score,
         timeout_s=data.timeout_s,
-        requires_docker=data.requires_docker,
+        requires_docker=True if data.grader == "code_tests" else data.requires_docker,
         enabled=data.enabled,
     )
     return db.save_eval_task(task)

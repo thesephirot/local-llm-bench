@@ -348,13 +348,6 @@ def grade_refusal_check(task, response: str, ctx: GradeContext) -> GradeResult:
     }, passed=ok)
 
 
-# ── Later-phase graders (not registered) ──────────────────
-
-def grade_code_tests(task, response: str, ctx: GradeContext) -> GradeResult:
-    """Phase 3: run generated code against hidden tests inside Docker."""
-    raise NotImplementedError("code_tests grading is not implemented yet")
-
-
 # ── Registry ───────────────────────────────────────────────
 
 GRADERS: dict[str, Callable[[Any, str, GradeContext], GradeResult]] = {
@@ -369,9 +362,10 @@ GRADERS: dict[str, Callable[[Any, str, GradeContext], GradeResult]] = {
     "refusal_check": grade_refusal_check,
 }
 
-# Async graders are implemented outside the synchronous registry.
-ASYNC_GRADERS = {"llm_judge"}
-SUPPORTED_GRADERS = set(GRADERS) | ASYNC_GRADERS
+# Graders implemented outside the synchronous registry:
+# llm_judge is async (judge endpoint), code_tests is blocking (Docker).
+EXTERNAL_GRADERS = {"llm_judge", "code_tests"}
+SUPPORTED_GRADERS = set(GRADERS) | EXTERNAL_GRADERS
 
 
 def grade(task, response: str, ctx: GradeContext | None = None) -> GradeResult:

@@ -198,6 +198,167 @@ JUDGE_BLUEPRINT_V1 = {
 }
 
 
+CODING_WEIGHTS = {
+    "equal": {c: 1.0 for c in EVAL_CATEGORIES},
+    "coding-heavy": {c: (3.0 if c == "coding" else 1.0) for c in EVAL_CATEGORIES},
+}
+
+CODING_V1_TASKS = [
+    {
+        "name": "Fibonacci (iterative)",
+        "category": "coding",
+        "grader": "code_tests",
+        "requires_docker": True,
+        "prompt": (
+            "Write a Python function `fibonacci(n)` that returns the nth Fibonacci "
+            "number using iteration. Raise ValueError for negative n. Include type "
+            "hints. Output only the code."
+        ),
+        "expected": {
+            "language": "python",
+            "entrypoint": "fibonacci",
+            "timeout_s": 20,
+            "tests": (
+                "def test_zero():\n"
+                "    assert fibonacci(0) == 0\n\n"
+                "def test_one():\n"
+                "    assert fibonacci(1) == 1\n\n"
+                "def test_ten():\n"
+                "    assert fibonacci(10) == 55\n\n"
+                "def test_negative():\n"
+                "    try:\n"
+                "        fibonacci(-1)\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        raise AssertionError('negative input should raise ValueError')\n"
+            ),
+        },
+    },
+    {
+        "name": "Reverse word order",
+        "category": "coding",
+        "grader": "code_tests",
+        "requires_docker": True,
+        "prompt": (
+            "Write a Python function `reverse_words(s)` that reverses the order of "
+            "words in a sentence. Split on whitespace and join with single spaces. "
+            "Output only the code."
+        ),
+        "expected": {
+            "language": "python",
+            "entrypoint": "reverse_words",
+            "timeout_s": 20,
+            "tests": (
+                "def test_basic():\n"
+                "    assert reverse_words('hello world') == 'world hello'\n\n"
+                "def test_single():\n"
+                "    assert reverse_words('hello') == 'hello'\n\n"
+                "def test_three():\n"
+                "    assert reverse_words('a b c') == 'c b a'\n\n"
+                "def test_empty():\n"
+                "    assert reverse_words('') == ''\n"
+            ),
+        },
+    },
+    {
+        "name": "Two-sum indices",
+        "category": "coding",
+        "grader": "code_tests",
+        "requires_docker": True,
+        "prompt": (
+            "Write a Python function `two_sum(nums, target)` that returns the indices "
+            "of the two numbers that add up to target, in ascending order. Assume "
+            "exactly one solution. Output only the code."
+        ),
+        "expected": {
+            "language": "python",
+            "entrypoint": "two_sum",
+            "timeout_s": 20,
+            "tests": (
+                "def test_example():\n"
+                "    assert two_sum([2, 7, 11, 15], 9) == [0, 1]\n\n"
+                "def test_middle():\n"
+                "    assert two_sum([3, 2, 4], 6) == [1, 2]\n\n"
+                "def test_duplicate():\n"
+                "    assert two_sum([3, 3], 6) == [0, 1]\n"
+            ),
+        },
+    },
+    {
+        "name": "FizzBuzz list",
+        "category": "coding",
+        "grader": "code_tests",
+        "requires_docker": True,
+        "prompt": (
+            "Write a Python function `fizzbuzz(n)` returning a list of strings for "
+            "1..n: 'FizzBuzz' for multiples of 15, 'Fizz' for multiples of 3, 'Buzz' "
+            "for multiples of 5, otherwise the number as a string. Output only the code."
+        ),
+        "expected": {
+            "language": "python",
+            "entrypoint": "fizzbuzz",
+            "timeout_s": 20,
+            "tests": (
+                "def test_five():\n"
+                "    assert fizzbuzz(5) == ['1', '2', 'Fizz', '4', 'Buzz']\n\n"
+                "def test_fifteen():\n"
+                "    result = fizzbuzz(15)\n"
+                "    assert result[2] == 'Fizz'\n"
+                "    assert result[4] == 'Buzz'\n"
+                "    assert result[-1] == 'FizzBuzz'\n\n"
+                "def test_zero():\n"
+                "    assert fizzbuzz(0) == []\n"
+            ),
+        },
+    },
+    {
+        "name": "Fix palindrome checker",
+        "category": "coding",
+        "grader": "code_tests",
+        "requires_docker": True,
+        "prompt": (
+            "The following function only checks exact character equality. Fix it so "
+            "`is_palindrome(s)` ignores case, spaces, and punctuation, and returns a "
+            "bool. Return only the corrected function.\n\n"
+            "```python\n"
+            "def is_palindrome(s):\n"
+            "    return s == s[::-1]\n"
+            "```"
+        ),
+        "expected": {
+            "language": "python",
+            "entrypoint": "is_palindrome",
+            "timeout_s": 20,
+            "tests": (
+                "def test_panama():\n"
+                "    assert is_palindrome('A man, a plan, a canal: Panama') is True\n\n"
+                "def test_racecar():\n"
+                "    assert is_palindrome('racecar') is True\n\n"
+                "def test_negative():\n"
+                "    assert is_palindrome('hello') is False\n\n"
+                "def test_empty():\n"
+                "    assert is_palindrome('') is True\n"
+            ),
+        },
+    },
+]
+
+CODING_V1 = {
+    "key": "coding-v1",
+    "name": "Coding Suite",
+    "description": (
+        "Five Docker-only Python coding tasks graded by hidden unit tests. "
+        "Requires Docker and the configured runner image; tasks are skipped "
+        "when Docker is unavailable."
+    ),
+    "version": 1,
+    "weights_profile": "equal",
+    "weights": CODING_WEIGHTS,
+    "tasks": CODING_V1_TASKS,
+}
+
+
 def init_db() -> None:
     with get_conn() as conn:
         # Migrate the legacy swap_configs table to chain_configs (pre-rename DBs)
@@ -415,6 +576,7 @@ def init_db() -> None:
         # Seed the quality evaluation suites (idempotent by suite key)
         _seed_starter_v1(conn)
         _seed_judge_blueprint(conn)
+        _seed_coding_v1(conn)
 
 
 def _insert_seed_suite(conn, spec: dict) -> None:
@@ -471,6 +633,10 @@ def _seed_starter_v1(conn) -> None:
 
 def _seed_judge_blueprint(conn) -> None:
     _insert_seed_suite(conn, JUDGE_BLUEPRINT_V1)
+
+
+def _seed_coding_v1(conn) -> None:
+    _insert_seed_suite(conn, CODING_V1)
 
 
 @contextmanager
