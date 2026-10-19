@@ -6,6 +6,7 @@ import os
 import time
 import datetime
 import logging
+from dataclasses import asdict
 from typing import Optional
 
 import httpx
@@ -17,8 +18,14 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
-from .models import EndpointConfig, PromptPreset, ChainConfig, BenchmarkResult, ChainRunRequest, ChainStepResult, ChainRunResult, ErrorCategory
+from .models import (
+    EndpointConfig, PromptPreset, ChainConfig, BenchmarkResult, ChainRunRequest,
+    ChainStepResult, ChainRunResult, ErrorCategory,
+    EvalSuite, EvalTask,
+)
 from . import database as db
+from . import eval_runner
+from .graders import GRADERS
 
 _db_sync = db._db_sync  # re-export for use in SSE generator
 db.init_db()
@@ -105,6 +112,58 @@ class ChainConfigUpdate(BaseModel):
 
 class ComparisonRequest(BaseModel):
     result_ids: list[str]
+
+
+# ── Quality evaluation schemas ──────────────────────────────
+
+class EvalSuiteCreate(BaseModel):
+    key: str
+    name: str
+    description: str = ""
+    version: int = Field(default=1, ge=1)
+    weights_profile: str = "equal"
+    weights: dict = {}
+
+
+class EvalSuiteUpdate(BaseModel):
+    id: str
+    key: str
+    name: str
+    description: str = ""
+    version: int = Field(default=1, ge=1)
+    weights_profile: str = "equal"
+    weights: dict = {}
+
+
+class EvalTaskCreate(BaseModel):
+    name: str
+    prompt: str = ""
+    steps: list[str] = []
+    category: str
+    grader: str
+    expected: dict = {}
+    rubric: str = ""
+    weight: float = Field(default=1.0, gt=0)
+    max_score: float = Field(default=1.0, gt=0)
+    timeout_s: int = Field(default=120, ge=1, le=3600)
+    requires_docker: bool = False
+    enabled: bool = True
+
+
+class EvalTaskUpdate(EvalTaskCreate):
+    id: str
+
+
+class EvalRunRequest(BaseModel):
+    suite_id: str
+    endpoint_id: str
+    model: str
+    repeats: int = Field(default=3, ge=1, le=20)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=2048, ge=1, le=131072)
+    weight_profile: str = "equal"
+    judge_endpoint_id: str = ""
+    judge_model: str = ""
 
 
 # ── Shared Chain Execution ────────────────────────────────
@@ -230,6 +289,7 @@ async def _execute_chain(config_ids: list[str]):
                     preset_steps=preset.get("steps") or [preset.get("prompt", "Hello, how are you today?")],
                     max_tokens=cfg.max_tokens,
                     temperature=cfg.temperature,
+                    source="chain",
                 ))
                 cancel_task = asyncio.create_task(cancel_event.wait())
                 done, _ = await asyncio.wait({bench_task, cancel_task},
@@ -368,6 +428,7 @@ async def _run_single_benchmark(
     preset_prompt: str | None = None,
     max_tokens: int = 2048,
     temperature: float = 0.7,
+    source: str = "manual",
 ) -> BenchmarkResult:
     """Run a streaming benchmark (one or more prompt steps) and return the result.
 
@@ -398,6 +459,7 @@ async def _run_single_benchmark(
         model=model,
         preset_name=preset_name,
         prompt=preset_steps[0],
+        source=source,
     )
 
     async def _fail(error: str, category: ErrorCategory, status_code: int | None = None,
@@ -757,8 +819,10 @@ async def get_results(
     preset: str | None = None,
     from_date: str | None = None,
     to_date: str | None = None,
+    include_eval: bool = False,
 ):
-    return db.list_results_filter(limit, model, preset, from_date, to_date)
+    return db.list_results_filter(limit, model, preset, from_date, to_date,
+                                  include_eval=include_eval)
 
 
 @app.get("/api/history")
@@ -769,8 +833,10 @@ async def get_history(
     endpoint: str | None = None,
     from_date: str | None = None,
     to_date: str | None = None,
+    include_eval: bool = False,
 ):
-    return db.list_results_history(limit, model, preset, endpoint, from_date, to_date)
+    return db.list_results_history(limit, model, preset, endpoint, from_date, to_date,
+                                   include_eval=include_eval)
 
 
 @app.get("/api/results/{result_id}")
@@ -931,6 +997,288 @@ async def get_trends(
 @app.get("/api/best-worst")
 async def get_best_worst():
     return db.get_best_worst()
+
+
+# ── Quality Evaluation ──────────────────────────────────────
+
+def _normalize_task_payload(data) -> tuple[list[str], str]:
+    steps = [s.strip() for s in data.steps if s.strip()]
+    if not steps and data.prompt.strip():
+        steps = [data.prompt.strip()]
+    if not steps:
+        raise HTTPException(400, "Task must have at least one prompt step")
+    if data.grader not in GRADERS:
+        raise HTTPException(400, f"Unknown or unimplemented grader: {data.grader}")
+    return steps, steps[0]
+
+
+def _validated_weights(weights: dict, profile: str) -> dict:
+    weights = weights or db.DEFAULT_WEIGHTS
+    if profile not in weights:
+        raise HTTPException(400, f"Unknown weight profile: {profile}")
+    return weights
+
+
+@app.get("/api/eval/capabilities")
+async def eval_capabilities():
+    docker_ok = await asyncio.to_thread(eval_runner.docker_available)
+    return {
+        "docker_available": docker_ok,
+        "graders": sorted(GRADERS.keys()),
+        "weight_profiles": list(db.DEFAULT_WEIGHTS.keys()),
+        "judge_endpoints": [],  # Phase 2
+        "phases": {"judge": False, "code_execution": False},  # Phase 3
+    }
+
+
+# ── Eval suites ─────────────────────────────────────────────
+
+@app.get("/api/eval/suites")
+async def get_eval_suites():
+    return db.list_eval_suites()
+
+
+@app.post("/api/eval/suites")
+async def create_eval_suite(data: EvalSuiteCreate):
+    if not data.key.strip():
+        raise HTTPException(400, "Suite key is required")
+    if db.get_eval_suite_by_key(data.key.strip()):
+        raise HTTPException(400, f"Suite key already exists: {data.key}")
+    weights = _validated_weights(data.weights, data.weights_profile)
+    suite = EvalSuite(
+        key=data.key.strip(),
+        name=data.name,
+        description=data.description,
+        version=data.version,
+        weights_profile=data.weights_profile,
+        weights=weights,
+        created_at=datetime.datetime.now().isoformat(),
+    )
+    return db.save_eval_suite(suite)
+
+
+@app.put("/api/eval/suites/{suite_id}")
+async def update_eval_suite(suite_id: str, data: EvalSuiteUpdate):
+    existing = db.get_eval_suite(suite_id)
+    if not existing:
+        raise HTTPException(404, "Suite not found")
+    if data.key != existing.key and db.get_eval_suite_by_key(data.key):
+        raise HTTPException(400, f"Suite key already exists: {data.key}")
+    weights = _validated_weights(data.weights or existing.weights, data.weights_profile)
+    suite = EvalSuite(
+        id=suite_id,
+        key=data.key,
+        name=data.name,
+        description=data.description,
+        version=data.version,
+        weights_profile=data.weights_profile,
+        weights=weights,
+        created_at=existing.created_at,
+    )
+    return db.save_eval_suite(suite)
+
+
+@app.delete("/api/eval/suites/{suite_id}")
+async def delete_eval_suite(suite_id: str):
+    db.delete_eval_suite(suite_id)
+    return {"ok": True}
+
+
+# ── Eval tasks ──────────────────────────────────────────────
+
+@app.get("/api/eval/suites/{suite_id}/tasks")
+async def get_eval_tasks(suite_id: str):
+    if not db.get_eval_suite(suite_id):
+        raise HTTPException(404, "Suite not found")
+    return db.list_eval_tasks(suite_id)
+
+
+@app.post("/api/eval/suites/{suite_id}/tasks")
+async def create_eval_task(suite_id: str, data: EvalTaskCreate):
+    if not db.get_eval_suite(suite_id):
+        raise HTTPException(404, "Suite not found")
+    steps, prompt = _normalize_task_payload(data)
+    task = EvalTask(
+        suite_id=suite_id,
+        name=data.name,
+        prompt=prompt,
+        steps=steps,
+        category=data.category,
+        grader=data.grader,
+        expected=data.expected,
+        rubric=data.rubric,
+        weight=data.weight,
+        max_score=data.max_score,
+        timeout_s=data.timeout_s,
+        requires_docker=data.requires_docker,
+        enabled=data.enabled,
+    )
+    return db.save_eval_task(task)
+
+
+@app.put("/api/eval/tasks/{task_id}")
+async def update_eval_task(task_id: str, data: EvalTaskUpdate):
+    existing = db.get_eval_task(task_id)
+    if not existing:
+        raise HTTPException(404, "Task not found")
+    steps, prompt = _normalize_task_payload(data)
+    task = EvalTask(
+        id=task_id,
+        suite_id=existing.suite_id,
+        name=data.name,
+        prompt=prompt,
+        steps=steps,
+        category=data.category,
+        grader=data.grader,
+        expected=data.expected,
+        rubric=data.rubric,
+        weight=data.weight,
+        max_score=data.max_score,
+        timeout_s=data.timeout_s,
+        requires_docker=data.requires_docker,
+        enabled=data.enabled,
+    )
+    return db.save_eval_task(task)
+
+
+@app.delete("/api/eval/tasks/{task_id}")
+async def delete_eval_task(task_id: str):
+    db.delete_eval_task(task_id)
+    return {"ok": True}
+
+
+# ── Eval runs ──────────────────────────────────────────────
+
+@app.post("/api/eval/run")
+async def run_eval(data: EvalRunRequest, stream: bool = Query(default=False)):
+    suite = db.get_eval_suite(data.suite_id)
+    if not suite:
+        raise HTTPException(404, "Suite not found")
+    endpoint = db.get_endpoint(data.endpoint_id)
+    if not endpoint:
+        raise HTTPException(404, "Endpoint not found")
+    tasks = [t for t in db.list_eval_tasks(suite.id) if t.enabled]
+    if not tasks:
+        raise HTTPException(400, "Suite has no enabled tasks")
+    profiles = suite.weights or db.DEFAULT_WEIGHTS
+    if data.weight_profile not in profiles:
+        raise HTTPException(400, f"Unknown weight profile: {data.weight_profile}")
+
+    kwargs = dict(
+        suite_id=suite.id,
+        endpoint=endpoint,
+        model=data.model,
+        repeats=data.repeats,
+        temperature=data.temperature,
+        max_tokens=data.max_tokens,
+        weight_profile=data.weight_profile,
+    )
+
+    if stream:
+        return StreamingResponse(
+            eval_runner._stream_eval(**kwargs),
+            media_type="text/event-stream",
+            headers={"X-Accel-Buffering": "no"},
+        )
+
+    start: dict = {}
+    complete: dict = {}
+    results: list[dict] = []
+    async for kind, payload in eval_runner._execute_eval(**kwargs):
+        if kind == "start":
+            start = payload
+        elif kind == "task_result":
+            results.append(payload)
+        elif kind == "complete":
+            complete = payload
+        elif kind == "error":
+            raise HTTPException(500, payload.get("message", "Eval failed"))
+
+    return {
+        "run_id": start.get("run_id"),
+        "status": complete.get("status"),
+        "cancelled": complete.get("cancelled", False),
+        "aggregate": complete.get("aggregate", {}),
+        "results": results,
+    }
+
+
+@app.get("/api/eval/status")
+async def eval_status():
+    return eval_runner.eval_status()
+
+
+@app.post("/api/eval/runs/{run_id}/cancel")
+async def cancel_eval(run_id: str):
+    if not eval_runner.cancel_eval(run_id):
+        raise HTTPException(409, "Eval run is not running on this server")
+    return {"ok": True}
+
+
+@app.get("/api/eval/runs")
+async def get_eval_runs(
+    limit: int = 100,
+    suite_id: str | None = None,
+    model: str | None = None,
+):
+    return db.list_eval_runs(limit, suite_id, model)
+
+
+@app.get("/api/eval/runs/{run_id}")
+async def get_eval_run(run_id: str):
+    run = db.get_eval_run(run_id)
+    if not run:
+        raise HTTPException(404, "Eval run not found")
+    tasks = db.list_eval_tasks(run.suite_id)
+    task_map = {t.id: t for t in tasks}
+    results = []
+    for tr in db.list_eval_task_results(run_id):
+        task = task_map.get(tr.task_id)
+        d = asdict(tr)
+        d["task_name"] = task.name if task else ""
+        d["category"] = task.category if task else ""
+        d["grader"] = task.grader if task else ""
+        d["expected"] = task.expected if task else {}
+        results.append(d)
+    return {"run": asdict(run), "tasks": [asdict(t) for t in tasks], "results": results}
+
+
+@app.delete("/api/eval/runs/{run_id}")
+async def delete_eval_run(run_id: str):
+    db.delete_eval_run(run_id)
+    return {"ok": True}
+
+
+@app.get("/api/eval/leaderboard")
+async def eval_leaderboard(
+    suite_id: str,
+    weight_profile: str | None = None,
+    suite_version: int | None = None,
+):
+    suite = db.get_eval_suite(suite_id)
+    if not suite:
+        raise HTTPException(404, "Suite not found")
+    profile = weight_profile or suite.weights_profile
+    version = suite_version if suite_version is not None else suite.version
+    entries = db.get_eval_leaderboard(suite.id, profile, version)
+    return {
+        "suite_id": suite.id,
+        "suite_key": suite.key,
+        "suite_version": version,
+        "weight_profile": profile,
+        "entries": entries,
+    }
+
+
+@app.get("/api/eval/models/{model:path}")
+async def eval_model_card(model: str, suite_id: str | None = None):
+    history = db.get_eval_model_history(model, suite_id)
+    return {
+        "model": model,
+        "suite_id": suite_id,
+        "latest": history[0] if history else None,
+        "history": history,
+    }
 
 
 def main():

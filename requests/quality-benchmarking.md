@@ -1,0 +1,16 @@
+Add a quality-evaluation layer to the dashboard: versioned task suites graded by deterministic graders, an eval runner with repeats, aggregate quality scoring, a leaderboard API, and a new Quality tab.
+
+Where: app/models.py, app/database.py, app/graders.py (new), app/eval_runner.py (new), app/main.py, static/index.html, static/app.js, tests/test_graders.py (new), tests/test_eval_runner.py (new), tests/test_eval_api.py (new), README.md. Full plan: specs/5d84454a_quality-benchmarking.md (Phase 1 only).
+
+Done means:
+- Four new tables/dataclasses exist (`eval_suites`, `eval_tasks`, `eval_runs`, `eval_task_results`) with additive migrations; existing tables keep working. `results` gains `source TEXT NOT NULL DEFAULT 'manual'`, and eval-created rows use `source='eval'`.
+- `app/graders.py` provides a `GRADERS` registry with nine deterministic graders: `exact_match`, `contains_all`, `regex`, `numeric`, `multiple_choice`, `json_schema`, `list_match`, `keyword_f1`, `refusal_check`. Each returns `score`, `max_score`, `passed`, and a human-readable `grader_detail`.
+- `starter-v1` is seeded idempotently by suite key: 15 tasks across 7 categories (instruction_following, knowledge, reasoning, structured_output, multilingual, long_context, safety), with `equal` and `coding-heavy` weight profiles stored on the suite. No execution-required tasks in this phase.
+- `POST /api/eval/run` runs a suite against an endpoint/model with configurable repeats (default 3), temperature default 0.0, per-task timeout, cancellation, background execution, and SSE streaming (`stream=true`) with keepalive. Generation reuses `_run_single_benchmark`; successful responses are graded and linked via `benchmark_result_id`.
+- Aggregates are computed and persisted: Quality Score (0–100), per-category scores, pass@1/pass@k, consistency (null when repeats == 1), and quality-adjusted throughput. Errored or Docker-gated repeats are excluded from scoring and surfaced as `errors` / `tasks_skipped`, never silently scored 0.
+- API endpoints exist: `/api/eval/capabilities`, suite CRUD, task CRUD, run (sync + SSE), run cancel, runs list/detail/delete, `/api/eval/leaderboard`, and `/api/eval/models/{model}`. Leaderboard entries are filtered by suite version and weight profile.
+- New Quality tab: capability banner, run controls (suite, repeats, temperature, max tokens, weight profile), sortable leaderboard, Chart.js radar + category bars, and a per-task drill-down showing prompt, expected/rubric, actual response, score, pass flag, and grader detail.
+- `/api/results` and `/api/history` exclude `source='eval'` by default; `include_eval=true` includes them. Existing speed-benchmark behavior is unchanged.
+- New tests cover every grader, eval execution/grading/aggregation/partial failure/cancellation via a fake HTTP server, API CRUD and leaderboard, and seed idempotency. `uv run pytest` passes, including the untouched existing tests.
+
+Out of scope: LLM-as-judge grading (Phase 2), Docker code execution and the `coding-v1` suite (Phase 3), embedding similarity, human score overrides, regression tracking, export, and any changes to existing presets, chain configs, or Dashboard/History/Compare/Trends UI beyond the `include_eval` default filter.

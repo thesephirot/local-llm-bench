@@ -67,6 +67,7 @@ class BenchmarkResult:
     status_code: int | None = None
     tokens_estimated: bool = False  # True when token counts fell back to char/4 estimate
     steps: list[dict] = field(default_factory=list)  # per-step {prompt, response, prompt_tokens, completion_tokens, total_time_ms}
+    source: str = "manual"          # manual | chain | eval
 
 
 @dataclass
@@ -100,6 +101,81 @@ class ChainRunResult:
 class ChainRunRequest(BaseModel):
     """Request body for running a chain of benchmarks."""
     config_ids: list[str]
+
+
+# ── Quality evaluation ─────────────────────────────────────
+
+@dataclass
+class EvalSuite:
+    """A versioned bundle of graded evaluation tasks."""
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    key: str = ""
+    name: str = ""
+    description: str = ""
+    version: int = 1
+    weights_profile: str = "equal"
+    # {profile_name: {category: weight}}
+    weights: dict = field(default_factory=dict)
+    created_at: str = ""
+
+
+@dataclass
+class EvalTask:
+    """One graded task inside a suite."""
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    suite_id: str = ""
+    name: str = ""
+    prompt: str = ""
+    steps: list[str] = field(default_factory=list)
+    category: str = ""
+    grader: str = ""
+    expected: dict = field(default_factory=dict)
+    rubric: str = ""
+    weight: float = 1.0
+    max_score: float = 1.0
+    timeout_s: int = 120
+    requires_docker: bool = False
+    enabled: bool = True
+
+
+@dataclass
+class EvalRun:
+    """One model x one suite x N repeats."""
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    suite_id: str = ""
+    suite_key: str = ""
+    suite_version: int = 1
+    endpoint_id: str = ""
+    endpoint_name: str = ""
+    model: str = ""
+    repeats: int = 3
+    temperature: float = 0.0
+    max_tokens: int = 2048
+    weight_profile: str = "equal"
+    judge_endpoint_id: str = ""
+    judge_model: str = ""
+    status: str = "running"          # running | complete | cancelled | failed
+    started_at: str = ""
+    finished_at: str = ""
+    aggregate: dict = field(default_factory=dict)
+
+
+@dataclass
+class EvalTaskResult:
+    """Per-task, per-repeat graded result."""
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    eval_run_id: str = ""
+    task_id: str = ""
+    repeat_index: int = 0
+    response: str = ""
+    score: float = 0.0
+    max_score: float = 1.0
+    normalized_score: float = 0.0
+    passed: bool = False
+    grader_detail: dict = field(default_factory=dict)
+    benchmark_result_id: str = ""
+    error: str = ""
+    execution_backend: str = ""  # none for deterministic graders; docker for code (Phase 3)
 
 
 class ErrorCategory(str, Enum):

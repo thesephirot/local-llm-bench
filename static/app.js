@@ -1,6 +1,7 @@
 // LLM Benchmark Dashboard
 let presets={},running=false,sortCol='created_at',sortDir='desc',allResults=[],chartInstances={},allChainConfigs=[],compareSelected=[],chainSelected=new Set(),chainCfgSelected=[];
 let presetSteps=[];  // steps editor state
+let evalSuites=[],evalCaps=null,evalTasks=[],evalTaskSteps=[''],evalRadar=null,evalRunning=false;
 const $=s=>document.getElementById(s);
 const esc=s=>{const d=document.createElement('div');d.textContent=s;return d.innerHTML};
 const fmt=d=>d?new Date(d).toLocaleString():'—';
@@ -50,7 +51,7 @@ function switchTab(n){
   const p=$('panel-'+n),t=$('tab-'+n);
   if(p)p.classList.remove('hidden');if(t){t.classList.remove('tab-inactive');t.classList.add('tab-active')}
   document.querySelectorAll('.sidebar-nav').forEach(b=>{const m=b.dataset.tab===n;b.classList.toggle('text-gray-200',m);b.classList.toggle('bg-surface-300',m);b.classList.toggle('text-gray-400',!m)});
-  if(n==='dashboard')loadDashboard();if(n==='history')loadHistory();if(n==='compare')loadCompare();if(n==='charts')loadCharts();
+  if(n==='dashboard')loadDashboard();if(n==='history')loadHistory();if(n==='compare')loadCompare();if(n==='charts')loadCharts();if(n==='quality')loadQuality();
 }
 function closeModal(id){$(id).classList.add('hidden')}
 
@@ -389,3 +390,359 @@ async function renderCharts(summary,latest,trends){
     chartInstances.runs=new Chart(gc('chartRuns'),{type:'bar',data:{labels:tLabels,datasets:[{label:'Runs',data:tCounts,backgroundColor:'rgba(139,92,246,0.6)',borderColor:'#8b5cf6',borderWidth:1}]},options:bo});
   }
 }
+
+// ── Quality Evaluation UI ──────────────────────────────────
+const EVAL_CATEGORIES=['instruction_following','knowledge','reasoning','structured_output','multilingual','long_context','safety','coding'];
+const fmtPct=v=>v==null?'—':(Number(v)*100).toFixed(1)+'%';
+
+function defaultEvalWeights(){
+  const equal={};EVAL_CATEGORIES.forEach(c=>{if(c!=='coding')equal[c]=1});
+  return {equal,'coding-heavy':{instruction_following:1,knowledge:1,reasoning:2,structured_output:2,multilingual:1,long_context:1,safety:1,coding:3}};
+}
+
+async function loadQuality(){
+  const panel=$('panel-quality');
+  if(evalRadar){try{evalRadar.destroy()}catch(e){}evalRadar=null}
+  panel.innerHTML='<div class="text-center py-24"><div class="inline-block w-10 h-10 border-4 border-cyan-500 border-t-transparent rounded-full animate-spin mb-4"></div><p class="text-sm text-gray-400">Loading quality suites…</p></div>';
+  try{
+    const[caps,suites,eps]=await Promise.all([api('/api/eval/capabilities'),api('/api/eval/suites'),api('/api/endpoints')]);
+    evalCaps=caps;evalSuites=suites;
+    const suiteOpts=suites.map(s=>`<option value="${s.id}">${esc(s.name)} (${esc(s.key)} v${s.version})</option>`).join('');
+    const epOpts=eps.map(e=>`<option value="${e.id}">${esc(e.name)}</option>`).join('');
+    panel.innerHTML=`<div class="max-w-7xl mx-auto space-y-4 fade-in">
+      <div class="flex items-center justify-between">
+        <div><h2 class="text-lg font-semibold">Model Quality</h2><p class="text-xs text-gray-500">Graded suites, pass rates and capability breakdowns</p></div>
+        <div class="flex gap-2">
+          <button onclick="showEvalSuiteModal()" class="px-3 py-1.5 text-xs bg-surface-200 hover:bg-surface-300 border border-surface-400 rounded-lg">+ Suite</button>
+          <button onclick="editEvalSuite()" class="px-3 py-1.5 text-xs bg-surface-200 hover:bg-surface-300 border border-surface-400 rounded-lg">Edit suite</button>
+          <button onclick="deleteEvalSuite()" class="px-3 py-1.5 text-xs bg-red-900/30 hover:bg-red-900/50 border border-red-800/50 text-red-400 rounded-lg">Delete</button>
+        </div>
+      </div>
+      <div id="evalCapBanner"></div>
+      <div class="bg-surface-200 border border-surface-300 rounded-xl p-4 space-y-3">
+        <div class="flex flex-wrap gap-3 items-end">
+          <div><label class="block text-xs text-gray-400 mb-1">Suite</label><select id="evalSuite" onchange="loadEvalSuiteData()" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm min-w-[220px] focus:outline-none focus:ring-2 focus:ring-cyan-500">${suiteOpts||'<option value="">— no suites —</option>'}</select></div>
+          <div><label class="block text-xs text-gray-400 mb-1">Endpoint</label><select id="evalEndpoint" onchange="loadEvalModels()" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm min-w-[160px] focus:outline-none focus:ring-2 focus:ring-cyan-500">${epOpts||'<option value="">— none —</option>'}</select></div>
+          <div><label class="block text-xs text-gray-400 mb-1">Model</label><select id="evalModel" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm min-w-[200px] focus:outline-none focus:ring-2 focus:ring-cyan-500"><option value="">— model —</option></select></div>
+          <div><label class="block text-xs text-gray-400 mb-1">Repeats</label><input id="evalRepeats" type="number" value="3" min="1" max="20" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm w-20 focus:outline-none focus:ring-2 focus:ring-cyan-500"></div>
+          <div><label class="block text-xs text-gray-400 mb-1">Temp</label><input id="evalTemp" type="number" value="0" min="0" max="2" step="0.1" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm w-16 focus:outline-none focus:ring-2 focus:ring-cyan-500"></div>
+          <div><label class="block text-xs text-gray-400 mb-1">Tokens</label><input id="evalMaxTokens" type="number" value="2048" min="64" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm w-24 focus:outline-none focus:ring-2 focus:ring-cyan-500"></div>
+          <div><label class="block text-xs text-gray-400 mb-1">Weights</label><select id="evalProfile" onchange="loadEvalSuiteData()" class="bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500"></select></div>
+          <button id="btnRunEval" onclick="runEval()" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg px-5 py-2 text-sm transition-colors">Run Eval</button>
+        </div>
+        <div id="evalProgress" class="text-xs text-gray-500"></div>
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div class="lg:col-span-2 bg-surface-200 border border-surface-300 rounded-xl overflow-hidden">
+          <div class="px-4 py-3 border-b border-surface-300"><h3 class="text-xs font-semibold text-gray-400 uppercase">Leaderboard</h3></div>
+          <div id="evalLeaderboard" class="p-3 overflow-x-auto"></div>
+        </div>
+        <div class="bg-surface-200 border border-surface-300 rounded-xl p-4">
+          <h3 class="text-xs font-semibold text-gray-400 uppercase mb-2">Quality Card</h3>
+          <div id="evalCard"></div>
+          <div class="mt-2" style="height:220px"><canvas id="evalRadarCanvas"></canvas></div>
+        </div>
+      </div>
+      <div id="evalRunDetail"></div>
+      <div class="bg-surface-200 border border-surface-300 rounded-xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-surface-300 flex items-center justify-between"><h3 class="text-xs font-semibold text-gray-400 uppercase">Suite Tasks</h3><button onclick="showEvalTaskModal()" class="text-cyan-400 hover:text-cyan-300 text-xs">+ Task</button></div>
+        <div id="evalTaskList" class="p-3"></div>
+      </div>
+    </div>`;
+    renderEvalCapabilities(caps);
+    if(suites.length){$('evalSuite').value=suites[0].id;await loadEvalSuiteData()}
+    else{renderEvalLeaderboard({entries:[]});renderEvalTasks();renderEvalCard(null)}
+    await loadEvalModels();
+  }catch(e){
+    panel.innerHTML=`<div class="text-center py-24 text-red-400"><p class="text-lg">Failed to load quality suites</p><p class="text-sm mt-1">${esc(e.message)}</p></div>`;
+  }
+}
+
+function renderEvalCapabilities(caps){
+  const el=$('evalCapBanner');if(!el)return;
+  const docker=!!caps.docker_available;
+  el.className=`rounded-lg border px-4 py-2 text-xs ${docker?'border-green-800/50 bg-green-900/20 text-green-300':'border-amber-800/50 bg-amber-900/20 text-amber-300'}`;
+  el.innerHTML=`<span>${docker?'🐳 Docker available — Docker-dependent tasks can run.':'⚠ Docker unavailable — Docker-dependent tasks will be skipped (not scored).'}</span><span class="ml-3 text-gray-500">Graders: ${(caps.graders||[]).length} · Judge: Phase 2</span>`;
+}
+
+async function loadEvalModels(){
+  const ep=$('evalEndpoint')?.value,sel=$('evalModel');if(!sel)return;
+  if(!ep){sel.innerHTML='<option value="">— model —</option>';return}
+  sel.innerHTML='<option value="">— loading… —</option>';
+  try{
+    const models=await api('/api/models?endpoint_id='+encodeURIComponent(ep));
+    sel.innerHTML='<option value="">— model —</option>'+models.map(m=>`<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+  }catch(e){sel.innerHTML=`<option value="">⚠ ${esc(e.message)}</option>`}
+}
+
+async function loadEvalSuiteData(){
+  const id=$('evalSuite')?.value;if(!id)return;
+  const suite=evalSuites.find(s=>s.id===id);if(!suite)return;
+  const profiles=Object.keys(suite.weights||{});if(!profiles.length)profiles.push('equal');
+  const sel=$('evalProfile');if(!sel)return;
+  const prev=sel.value;
+  sel.innerHTML=profiles.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('');
+  sel.value=prev&&profiles.includes(prev)?prev:(suite.weights_profile||profiles[0]);
+  const profile=sel.value;
+  try{
+    const[lb,tasks]=await Promise.all([
+      api(`/api/eval/leaderboard?suite_id=${encodeURIComponent(id)}&weight_profile=${encodeURIComponent(profile)}`),
+      api(`/api/eval/suites/${encodeURIComponent(id)}/tasks`)
+    ]);
+    evalTasks=tasks;
+    renderEvalLeaderboard(lb);
+    renderEvalTasks();
+    renderEvalCard(lb.entries&&lb.entries.length?lb.entries[0]:null);
+  }catch(e){
+    const el=$('evalLeaderboard');if(el)el.innerHTML=`<p class="text-red-400 text-xs">${esc(e.message)}</p>`;
+  }
+}
+
+function renderEvalLeaderboard(data){
+  const el=$('evalLeaderboard');if(!el)return;
+  const entries=[...(data.entries||[])].sort((a,b)=>b.quality_score-a.quality_score);
+  if(!entries.length){el.innerHTML='<p class="text-gray-500 text-xs py-6 text-center">No completed eval runs yet. Run the suite to build a leaderboard.</p>';return}
+  el.innerHTML=`<table class="w-full text-sm"><thead><tr class="border-b border-surface-300 bg-surface/80">
+    <th class="text-left px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Model</th>
+    <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Quality</th>
+    <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Pass@k</th>
+    <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Consistency</th>
+    <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Tok/s</th>
+    <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">TTFT</th>
+    <th class="text-right px-2 py-2 text-[10px] font-semibold text-gray-400 uppercase">Repeats</th>
+    <th class="px-2 py-2"></th>
+  </tr></thead><tbody class="divide-y divide-surface-300/50">${entries.map((e,i)=>`<tr class="hover:bg-surface-300/50">
+    <td class="px-2 py-2 text-xs font-medium">${i===0?'🏆 ':''}${esc(e.model)}<div class="text-[9px] text-gray-500">${esc(e.endpoint_name)}</div></td>
+    <td class="px-2 py-2 text-xs text-right text-emerald-400 font-bold">${fmtDec(e.quality_score,1)}</td>
+    <td class="px-2 py-2 text-xs text-right">${fmtPct(e.pass_at_k)}</td>
+    <td class="px-2 py-2 text-xs text-right">${e.consistency==null?'—':fmtPct(e.consistency)}</td>
+    <td class="px-2 py-2 text-xs text-right">${fmtDec(e.median_tps,1)}</td>
+    <td class="px-2 py-2 text-xs text-right">${fmtMs(e.median_ttft)}</td>
+    <td class="px-2 py-2 text-xs text-right">${e.repeats}</td>
+    <td class="px-2 py-2 text-right"><button onclick="showEvalRun('${e.run_id}')" class="text-cyan-400 hover:text-cyan-300 text-xs">View</button></td>
+  </tr>`).join('')}</tbody></table>`;
+}
+
+function renderEvalCard(entry){
+  const card=$('evalCard');if(!card)return;
+  if(!entry){card.innerHTML='<p class="text-gray-500 text-xs">No run selected.</p>';destroyEvalRadar();return}
+  const cats=entry.categories||{};
+  card.innerHTML=`<div class="text-2xl font-bold text-emerald-400">${fmtDec(entry.quality_score,1)}<span class="text-xs text-gray-500">/100</span></div>
+    <div class="text-[10px] text-gray-500 mt-1">${esc(entry.model)} · ${esc(entry.endpoint_name)}</div>
+    <div class="text-[10px] text-gray-500">v${entry.suite_version} · ${esc(entry.weight_profile)} · ${entry.repeats} repeats · ${entry.tasks_graded} graded / ${entry.tasks_skipped} skipped / ${entry.errors} errors</div>
+    <div class="mt-2 space-y-1">${Object.entries(cats).map(([c,v])=>`<div class="flex items-center gap-2 text-[10px]"><span class="w-28 truncate text-gray-400">${esc(c)}</span><div class="flex-1 bg-surface rounded h-1.5"><div class="h-1.5 rounded bg-cyan-500" style="width:${(v*100).toFixed(0)}%"></div></div><span class="w-8 text-right">${(v*100).toFixed(0)}%</span></div>`).join('')}</div>`;
+  renderEvalRadar(cats);
+}
+
+function destroyEvalRadar(){if(evalRadar){try{evalRadar.destroy()}catch(e){}evalRadar=null}}
+
+function renderEvalRadar(cats){
+  const el=$('evalRadarCanvas');if(!el)return;
+  destroyEvalRadar();
+  const labels=Object.keys(cats||{});
+  if(!labels.length)return;
+  const values=labels.map(k=>Math.round((cats[k]||0)*100));
+  evalRadar=new Chart(el.getContext('2d'),{type:'radar',data:{labels:labels.map(l=>l.replace(/_/g,' ')),datasets:[{label:'Score %',data:values,backgroundColor:'rgba(16,185,129,0.15)',borderColor:'#10b981',pointBackgroundColor:'#10b981'}]},options:{responsive:true,maintainAspectRatio:false,animation:false,plugins:{legend:{display:false}},scales:{r:{min:0,max:100,ticks:{color:'#6b7280',backdropColor:'transparent',stepSize:25},grid:{color:'#334155'},pointLabels:{color:'#9ca3af',font:{size:9}}}}}});
+}
+
+function renderEvalTasks(){
+  const el=$('evalTaskList');if(!el)return;
+  if(!evalTasks.length){el.innerHTML='<p class="text-gray-500 text-xs py-4 text-center">No tasks in this suite.</p>';return}
+  el.innerHTML=evalTasks.map(t=>`<div class="flex items-center gap-2 px-2 py-1 rounded hover:bg-surface-300 text-xs group">
+    <span class="flex-1 truncate">${esc(t.name)}</span>
+    <span class="text-[9px] text-gray-500">${esc(t.category)}</span>
+    <span class="text-[9px] text-cyan-500">${esc(t.grader)}</span>
+    ${t.requires_docker?'<span class="text-[9px] text-amber-400">docker</span>':''}
+    ${t.enabled?'':'<span class="text-[9px] text-gray-600">disabled</span>'}
+    <button onclick="editEvalTask('${t.id}')" class="hidden group-hover:inline text-gray-500 hover:text-gray-300">✏️</button>
+    <button onclick="deleteEvalTask('${t.id}')" class="hidden group-hover:inline text-red-500">✕</button>
+  </div>`).join('');
+}
+
+async function showEvalRun(runId){
+  const el=$('evalRunDetail');if(!el)return;
+  el.innerHTML='<p class="text-xs text-gray-500">Loading run…</p>';
+  try{
+    const d=await api('/api/eval/runs/'+encodeURIComponent(runId));
+    const run=d.run,agg=run.aggregate||{},results=d.results||[];
+    const byTask={};results.forEach(r=>{(byTask[r.task_id]=byTask[r.task_id]||[]).push(r)});
+    const cards=[{l:'Quality',v:fmtDec(agg.quality_score,1)},{l:'Pass@k',v:fmtPct(agg.pass_at_k)},{l:'Consistency',v:agg.consistency==null?'—':fmtPct(agg.consistency)},{l:'Median Tok/s',v:fmtDec(agg.median_tps,1)},{l:'Median TTFT',v:fmtMs(agg.median_ttft)},{l:'Tasks',v:`${agg.tasks_graded||0} / ${agg.tasks_skipped||0} / ${agg.errors||0}`}];
+    const taskCards=(d.tasks||[]).map(t=>{
+      const trs=byTask[t.id]||[];
+      const scores=trs.filter(r=>!r.error).map(r=>r.normalized_score);
+      const avg=scores.length?scores.reduce((a,b)=>a+b,0)/scores.length:0;
+      const passed=trs.some(r=>r.passed);
+      return `<details class="bg-surface rounded-lg p-3">
+        <summary class="cursor-pointer flex items-center gap-2 text-xs">
+          <span class="font-medium flex-1">${esc(t.name)}</span>
+          <span class="text-[9px] text-gray-500">${esc(t.category)}</span>
+          <span class="text-[9px] text-cyan-500">${esc(t.grader)}</span>
+          <span class="${passed?'text-green-400':'text-red-400'}">${fmtPct(avg)}</span>
+          <span class="text-[9px] text-gray-600">${trs.length} repeats</span>
+        </summary>
+        <div class="mt-2 space-y-2">
+          <div class="text-[10px] text-gray-500 uppercase">Prompt</div>
+          <div class="text-xs text-gray-300 whitespace-pre-wrap bg-surface-200 rounded p-2">${esc(t.prompt)}</div>
+          <div class="text-[10px] text-gray-500 uppercase">Expected / spec</div>
+          <pre class="text-[10px] text-gray-400 bg-surface-200 rounded p-2 overflow-x-auto">${esc(JSON.stringify(t.expected||{},null,2))}</pre>
+          ${trs.map(r=>`<div class="border-t border-surface-300/50 pt-2">
+            <div class="flex items-center gap-2 text-[10px]"><span class="text-gray-400">Repeat ${r.repeat_index+1}</span><span class="${r.passed?'text-green-400':'text-red-400'}">${fmtPct(r.normalized_score)}</span>${r.error?`<span class="text-red-400">${esc(r.error)}</span>`:''}</div>
+            <div class="text-xs text-gray-200 whitespace-pre-wrap mt-1">${esc(r.response||'—')}</div>
+            <div class="text-[10px] text-gray-500 mt-1">${esc((r.grader_detail&&r.grader_detail.reason)||'')}</div>
+          </div>`).join('')}
+        </div>
+      </details>`;
+    }).join('');
+    el.innerHTML=`<div class="bg-surface-200 border border-surface-300 rounded-xl p-4 space-y-3 fade-in">
+      <div class="flex items-center justify-between"><h3 class="text-sm font-semibold">Run ${esc(run.id)} · ${esc(run.model)}</h3><span class="text-[10px] text-gray-500">${esc(run.status)} · ${fmt(run.started_at)}</span></div>
+      <div class="grid grid-cols-2 md:grid-cols-6 gap-2">${cards.map(c=>`<div class="bg-surface rounded-lg p-2 text-center"><div class="text-sm font-bold text-emerald-400">${c.v}</div><div class="text-[9px] text-gray-500">${c.l}</div></div>`).join('')}</div>
+      <div class="text-[10px] text-gray-500">Suite ${esc(run.suite_key)} v${run.suite_version} · ${esc(run.weight_profile)} · temp ${run.temperature} · ${run.repeats} repeats · judge: ${esc(run.judge_model||'none')}</div>
+      <div class="space-y-2">${taskCards||'<p class="text-xs text-gray-500">No task results.</p>'}</div>
+    </div>`;
+    el.scrollIntoView({behavior:'smooth',block:'start'});
+  }catch(e){el.innerHTML=`<p class="text-red-400 text-xs">${esc(e.message)}</p>`}
+}
+
+async function runEval(){
+  if(evalRunning)return;
+  const suiteId=$('evalSuite')?.value,epId=$('evalEndpoint')?.value,model=$('evalModel')?.value;
+  if(!suiteId||!epId||!model){alert('Pick a suite, endpoint and model first.');return}
+  evalRunning=true;const btn=$('btnRunEval');if(btn){btn.disabled=true;btn.textContent='Running…'}
+  const prog=$('evalProgress');
+  prog.innerHTML='<span class="inline-block w-3 h-3 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin"></span> Starting eval…';
+  const body={suite_id:suiteId,endpoint_id:epId,model,repeats:parseInt($('evalRepeats').value)||3,temperature:parseFloat($('evalTemp').value)||0,max_tokens:parseInt($('evalMaxTokens').value)||2048,weight_profile:$('evalProfile').value||'equal'};
+  try{
+    const resp=await fetch('/api/eval/run?stream=true',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!resp.ok)throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+    const reader=resp.body.getReader(),decoder=new TextDecoder();
+    let buffer='';
+    while(true){
+      const{done,value}=await reader.read();if(done)break;
+      buffer+=decoder.decode(value,{stream:true});
+      const parts=buffer.split('\n\n');buffer=parts.pop()||'';
+      for(const part of parts){
+        const lines=part.trim().split('\n');let eventType='',dataStr='';
+        for(const line of lines){if(line.startsWith('event: '))eventType=line.slice(7).trim();else if(line.startsWith('data: '))dataStr=line.slice(6).trim()}
+        if(!eventType||!dataStr)continue;
+        let data;try{data=JSON.parse(dataStr)}catch(e){continue}
+        if(eventType==='start'){
+          prog.innerHTML=`<span class="text-emerald-400">Run ${esc(data.run_id)}</span> · ${data.total_tasks} tasks × ${data.repeats} repeats · Docker ${data.docker_available?'available':'unavailable'}`;
+        }else if(eventType==='task_start'){
+          prog.innerHTML+=`<div class="mt-1 text-[10px] text-gray-400">▶ ${esc(data.name)} (${data.task_index+1}/${data.total_tasks})</div>`;
+        }else if(eventType==='task_result'){
+          const s=data.error?`<span class="text-red-400">${esc(data.error)}</span>`:`<span class="${data.passed?'text-green-400':'text-amber-400'}">${fmtPct(data.normalized_score)}</span>`;
+          prog.innerHTML+=`<div class="text-[10px] text-gray-500">✓ ${esc(data.task_name)} · repeat ${data.repeat_index+1} · ${s}</div>`;
+        }else if(eventType==='complete'){
+          prog.innerHTML+=`<div class="mt-1 text-emerald-400">Complete · quality ${fmtDec(data.aggregate&&data.aggregate.quality_score,1)} · ${(data.aggregate&&data.aggregate.tasks_graded)||0} graded · ${(data.aggregate&&data.aggregate.tasks_skipped)||0} skipped</div>`;
+          await loadEvalSuiteData();
+          if(data.run_id)await showEvalRun(data.run_id);
+        }else if(eventType==='error'){
+          prog.innerHTML+=`<div class="text-red-400 mt-1">Error: ${esc(data.message)}</div>`;
+        }
+      }
+    }
+  }catch(e){prog.innerHTML+=`<div class="text-red-400 mt-1">${esc(e.message)}</div>`}
+  finally{evalRunning=false;if(btn){btn.disabled=false;btn.textContent='Run Eval'}}
+}
+
+// Suite editor
+function showEvalSuiteModal(){
+  $('evalSuiteModal').classList.remove('hidden');$('evalSuiteModalTitle').textContent='Add Quality Suite';
+  $('evalSuiteId').value='';$('evalSuiteKey').value='';$('evalSuiteName').value='';$('evalSuiteDesc').value='';
+  $('evalSuiteVersion').value='1';$('evalSuiteProfile').value='equal';$('evalSuiteKey').disabled=false;
+  $('evalSuiteWeights').value=JSON.stringify(defaultEvalWeights(),null,2);
+}
+
+function editEvalSuite(){
+  const id=$('evalSuite')?.value,s=evalSuites.find(x=>x.id===id);if(!s){alert('Select a suite first.');return}
+  $('evalSuiteModal').classList.remove('hidden');$('evalSuiteModalTitle').textContent='Edit Quality Suite';
+  $('evalSuiteId').value=s.id;$('evalSuiteKey').value=s.key;$('evalSuiteName').value=s.name;$('evalSuiteDesc').value=s.description||'';
+  $('evalSuiteVersion').value=s.version;$('evalSuiteProfile').value=s.weights_profile||'equal';
+  $('evalSuiteWeights').value=JSON.stringify(s.weights||defaultEvalWeights(),null,2);$('evalSuiteKey').disabled=true;
+}
+
+async function saveEvalSuite(){
+  const id=$('evalSuiteId').value;
+  let weights;try{weights=JSON.parse($('evalSuiteWeights').value||'{}')}catch(e){alert('Weights must be valid JSON');return}
+  const body={key:$('evalSuiteKey').value.trim(),name:$('evalSuiteName').value.trim(),description:$('evalSuiteDesc').value,version:parseInt($('evalSuiteVersion').value)||1,weights_profile:$('evalSuiteProfile').value,weights};
+  if(!body.key||!body.name){alert('Key and name are required.');return}
+  try{
+    if(id){body.id=id;await api('/api/eval/suites/'+id,{method:'PUT',body:JSON.stringify(body)})}
+    else await api('/api/eval/suites',{method:'POST',body:JSON.stringify(body)});
+    closeModal('evalSuiteModal');await loadQuality();
+  }catch(e){alert(e.message)}
+}
+
+async function deleteEvalSuite(){
+  const id=$('evalSuite')?.value;if(!id)return;
+  if(!confirm('Delete this suite, its tasks and all of its eval runs?'))return;
+  try{await api('/api/eval/suites/'+id,{method:'DELETE'});await loadQuality()}catch(e){alert(e.message)}
+}
+
+// Task editor
+function populateEvalTaskSelects(){
+  const cat=$('evalTaskCategory'),gr=$('evalTaskGrader');
+  cat.innerHTML=EVAL_CATEGORIES.map(c=>`<option value="${c}">${c.replace(/_/g,' ')}</option>`).join('');
+  const graders=(evalCaps&&evalCaps.graders)||['exact_match','contains_all','regex','numeric','multiple_choice','json_schema','list_match','keyword_f1','refusal_check'];
+  gr.innerHTML=graders.map(g=>`<option value="${g}">${g}</option>`).join('');
+}
+
+function showEvalTaskModal(){
+  const suiteId=$('evalSuite')?.value;if(!suiteId){alert('Select a suite first.');return}
+  $('evalTaskModal').classList.remove('hidden');$('evalTaskModalTitle').textContent='Add Eval Task';
+  $('evalTaskId').value='';$('evalTaskSuiteId').value=suiteId;$('evalTaskName').value='';
+  $('evalTaskExpected').value='{}';$('evalTaskRubric').value='';$('evalTaskWeight').value='1';$('evalTaskMaxScore').value='1';$('evalTaskTimeout').value='120';
+  $('evalTaskDocker').checked=false;$('evalTaskEnabled').checked=true;
+  populateEvalTaskSelects();$('evalTaskCategory').value='reasoning';$('evalTaskGrader').value='numeric';
+  evalTaskSteps=[''];renderEvalTaskSteps();
+}
+
+function editEvalTask(id){
+  const t=evalTasks.find(x=>x.id===id);if(!t)return;
+  $('evalTaskModal').classList.remove('hidden');$('evalTaskModalTitle').textContent='Edit Eval Task';
+  $('evalTaskId').value=t.id;$('evalTaskSuiteId').value=t.suite_id;$('evalTaskName').value=t.name;
+  populateEvalTaskSelects();
+  $('evalTaskCategory').value=t.category;$('evalTaskGrader').value=t.grader;
+  $('evalTaskExpected').value=JSON.stringify(t.expected||{},null,2);$('evalTaskRubric').value=t.rubric||'';
+  $('evalTaskWeight').value=t.weight;$('evalTaskMaxScore').value=t.max_score;$('evalTaskTimeout').value=t.timeout_s;
+  $('evalTaskDocker').checked=!!t.requires_docker;$('evalTaskEnabled').checked=!!t.enabled;
+  evalTaskSteps=(t.steps&&t.steps.length)?[...t.steps]:[t.prompt||''];renderEvalTaskSteps();
+}
+
+async function saveEvalTask(){
+  const id=$('evalTaskId').value,suiteId=$('evalTaskSuiteId').value;
+  const steps=[...document.querySelectorAll('.eval-task-step-input')].map(t=>t.value.trim()).filter(Boolean);
+  if(!steps.length){alert('At least one prompt step is required.');return}
+  let expected;try{expected=JSON.parse($('evalTaskExpected').value||'{}')}catch(e){alert('Expected must be valid JSON');return}
+  const body={name:$('evalTaskName').value.trim(),prompt:steps[0],steps,category:$('evalTaskCategory').value,grader:$('evalTaskGrader').value,expected,rubric:$('evalTaskRubric').value,weight:parseFloat($('evalTaskWeight').value)||1,max_score:parseFloat($('evalTaskMaxScore').value)||1,timeout_s:parseInt($('evalTaskTimeout').value)||120,requires_docker:$('evalTaskDocker').checked,enabled:$('evalTaskEnabled').checked};
+  if(!body.name){alert('Task name is required.');return}
+  try{
+    if(id){body.id=id;await api('/api/eval/tasks/'+id,{method:'PUT',body:JSON.stringify(body)})}
+    else await api(`/api/eval/suites/${suiteId}/tasks`,{method:'POST',body:JSON.stringify(body)});
+    closeModal('evalTaskModal');await loadEvalSuiteData();
+  }catch(e){alert(e.message)}
+}
+
+async function deleteEvalTask(id){
+  if(!confirm('Delete this task? Existing run results are kept.'))return;
+  try{await api('/api/eval/tasks/'+id,{method:'DELETE'});await loadEvalSuiteData()}catch(e){alert(e.message)}
+}
+
+function renderEvalTaskSteps(){
+  const el=$('evalTaskStepsList');if(!el)return;
+  el.innerHTML=evalTaskSteps.map((s,i)=>{
+    const canUp=i>0,canDown=i<evalTaskSteps.length-1,canDel=evalTaskSteps.length>1;
+    return`<div class="flex items-start gap-2">
+      <span class="text-xs text-gray-500 mt-2 w-4 shrink-0">${i+1}.</span>
+      <textarea class="eval-task-step-input flex-1 bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500" rows="2" oninput="evalTaskSteps[${i}]=this.value">${esc(s)}</textarea>
+      <div class="flex flex-col gap-0.5 shrink-0 mt-1">
+        <button ${canUp?'':'disabled class="opacity-30"'} onclick="moveEvalTaskStep(${i},-1)" class="text-gray-500 hover:text-gray-300 text-[10px] px-1">↑</button>
+        <button ${canDown?'':'disabled class="opacity-30"'} onclick="moveEvalTaskStep(${i},1)" class="text-gray-500 hover:text-gray-300 text-[10px] px-1">↓</button>
+        <button ${canDel?'':'disabled class="opacity-30"'} onclick="removeEvalTaskStep(${i})" class="text-red-500 hover:text-red-400 text-[10px] px-1">✕</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+function addEvalTaskStep(t=''){evalTaskSteps.push(t);renderEvalTaskSteps()}
+function removeEvalTaskStep(i){if(evalTaskSteps.length<=1)return;evalTaskSteps.splice(i,1);renderEvalTaskSteps()}
+function moveEvalTaskStep(i,d){const j=i+d;if(j<0||j>=evalTaskSteps.length)return;[evalTaskSteps[i],evalTaskSteps[j]]=[evalTaskSteps[j],evalTaskSteps[i]];renderEvalTaskSteps()}

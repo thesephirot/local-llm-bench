@@ -70,6 +70,7 @@ uv run pytest
 - **Charts & Trends** — time-series visualization of benchmark metrics, groupable by day or hour
 - **Custom presets** — create, edit, and delete benchmark prompts beyond the 5 shipped presets
 - **Chain benchmarks** — run multiple swap configs sequentially with live SSE progress tracking
+- **Quality benchmarks** — versioned graded suites, deterministic graders, per-capability quality scores, pass@k, consistency, and a Quality tab with leaderboard + drill-down
 - **Error classification** — HTTP errors, timeouts, and network failures are categorized automatically
 - **CLI entry point** — run `llm-bench` after installation to start the dashboard directly
 - **Start script** — `./start.sh` bootstraps dependencies and launches the server (foreground or `--bg`)
@@ -79,7 +80,9 @@ uv run pytest
 ```
 ├── app/
 │   ├── main.py        # FastAPI routes + benchmark runner
-│   ├── database.py    # SQLite layer (endpoints, results, presets, swap_configs)
+│   ├── eval_runner.py # Quality eval execution + aggregation
+│   ├── graders.py     # Deterministic graders + registry
+│   ├── database.py    # SQLite layer (endpoints, results, presets, eval suites)
 │   └── models.py      # Data classes
 ├── static/
 │   ├── index.html     # Frontend (Tailwind CSS, no build step)
@@ -91,16 +94,20 @@ uv run pytest
 
 ### Database
 
-The application uses a single SQLite file (`benchmarks.db`), auto-created on first run. Four tables are managed:
+The application uses a single SQLite file (`benchmarks.db`), auto-created on first run. The following tables are managed:
 
 | Table | Description |
 |---|---|
 | `endpoints` | Saved API endpoint configurations |
 | `results` | Benchmark run history with timing and token metrics |
 | `presets` | User-defined and seeded benchmark prompts (5 shipped) |
-| `swap_configs` | Named LlamaSwap-style saved configurations |
+| `chain_configs` | Named chain configurations bundling endpoint, models, preset and parameters |
 | `chain_runs` | Aggregated results for sequential chain benchmark executions |
 | `chain_steps` | Per-step results within a chain run, including error classification |
+| `eval_suites` | Versioned quality suites with per-category weight profiles |
+| `eval_tasks` | Graded tasks (prompt, category, grader, expected spec, weight) |
+| `eval_runs` | One model × suite × repeats run with aggregate quality metrics |
+| `eval_task_results` | Per-task, per-repeat score, pass flag, grader detail, speed link |
 
 No migration system is used; schema changes are handled via inline `ALTER TABLE` with graceful failure on duplicate columns.
 
@@ -185,6 +192,28 @@ No migration system is used; schema changes are handled via inline `ALTER TABLE`
 | `GET` | `/api/chains/{chain_id}` | Get a specific chain run with step details |
 | `DELETE` | `/api/chains/{chain_id}` | Delete a chain run and its steps |
 
+### Quality Evaluation
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/eval/capabilities` | Available graders, Docker status, weight profiles |
+| `GET` | `/api/eval/suites` | List suites with task counts |
+| `POST` | `/api/eval/suites` | Create a suite |
+| `PUT` | `/api/eval/suites/{id}` | Update a suite |
+| `DELETE` | `/api/eval/suites/{id}` | Delete a suite, its tasks and runs |
+| `GET` | `/api/eval/suites/{id}/tasks` | List tasks in a suite |
+| `POST` | `/api/eval/suites/{id}/tasks` | Create a task |
+| `PUT` | `/api/eval/tasks/{id}` | Update a task |
+| `DELETE` | `/api/eval/tasks/{id}` | Delete a task |
+| `POST` | `/api/eval/run?stream=true` | Run a suite (SSE progress or sync) |
+| `GET` | `/api/eval/status` | Active eval runs |
+| `POST` | `/api/eval/runs/{id}/cancel` | Cancel a running eval |
+| `GET` | `/api/eval/runs` | List eval runs (filter by suite/model) |
+| `GET` | `/api/eval/runs/{id}` | Run detail with task results |
+| `DELETE` | `/api/eval/runs/{id}` | Delete an eval run |
+| `GET` | `/api/eval/leaderboard?suite_id=` | Latest run per model, ranked by quality |
+| `GET` | `/api/eval/models/{model}` | Quality card + run history for a model |
+
 The chain benchmark feature executes multiple swap configs in sequence, one after another. Each step can succeed or fail independently — partial failures do not abort the entire chain. SSE streaming (`?stream=true`) yields real-time events (`start`, `step`, `complete`, `error`) as each step completes.
 
 #### Request
@@ -247,6 +276,36 @@ The chain benchmark feature executes multiple swap configs in sequence, one afte
 | `step` | Step result with benchmark metrics or error info |
 | `complete` | `{"completed_steps": N, "failed_steps": M}` |
 | `error` | `{"message": "..."}` |
+
+## Quality Benchmarking
+
+Speed runs answer "how fast?"; quality runs answer "how good?". Quality is an additive layer — presets, chain configs, and the speed dashboard are unchanged.
+
+### Concepts
+
+- **Suite** — a versioned bundle of tasks with per-category weight profiles (`equal`, `coding-heavy`). A seeded `starter-v1` suite ships with 15 tasks across instruction following, knowledge, reasoning, structured output, multilingual, long context, and safety.
+- **Task** — one or more prompt steps, a capability category, a grader, and an expected spec/rubric.
+- **Run** — one model × one suite × N repeats (default 3, temperature 0). Each repeat is generated through the normal streaming path, graded, and persisted.
+
+### Graders
+
+Deterministic graders are pure functions: `exact_match`, `contains_all`, `regex`, `numeric`, `multiple_choice`, `json_schema`, `list_match`, `keyword_f1`, `refusal_check`. LLM-as-judge and Docker-only code execution are later phases; Docker-dependent tasks are skipped (not scored) when Docker is unavailable.
+
+### Scoring
+
+```
+task_score       = score / max_score                     (0..1)
+category_score   = Σ(weight × task_score) / Σ(weight)
+quality_score    = 100 × Σ(profile_weight × category) / Σ(profile_weight)
+pass@k           = tasks with any repeat passed by the grader / graded tasks
+consistency      = 1 − mean(stdev of repeat scores)      (null when repeats = 1)
+```
+
+Failed generations are excluded from scoring and reported as `errors`; tasks with no graded repeats are reported as `tasks_skipped`. Comparability requires the same suite version, weight profile, repeats, and judge model (judge in Phase 2).
+
+### Quality tab
+
+The **Quality** tab provides suite/task editing, run controls, a sortable leaderboard, a radar chart of category scores, and a per-task drill-down showing the prompt, expected spec, actual response, score, and grader reason. Eval-created benchmark rows use `source='eval'` and are excluded from History, Dashboard, and Trends by default; pass `include_eval=true` to `/api/results` or `/api/history` to include them.
 
 ## Query Parameters
 
