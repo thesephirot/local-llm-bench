@@ -6,6 +6,7 @@ import os
 import time
 import datetime
 import logging
+from types import SimpleNamespace
 from typing import Optional
 
 import httpx
@@ -19,6 +20,9 @@ logger = logging.getLogger(__name__)
 
 from .models import EndpointConfig, PromptPreset, ChainConfig, BenchmarkResult, ChainRunRequest, ChainStepResult, ChainRunResult, ErrorCategory
 from . import database as db
+from . import code_runner
+from . import graders
+from . import judge
 
 _db_sync = db._db_sync  # re-export for use in SSE generator
 db.init_db()
@@ -29,6 +33,14 @@ db.init_db()
 # with LLM_BENCH_TIMEOUT_S if needed.
 _READ_TIMEOUT_S = float(os.environ.get("LLM_BENCH_TIMEOUT_S", "900"))
 BENCH_TIMEOUT = httpx.Timeout(connect=10.0, read=_READ_TIMEOUT_S, write=30.0, pool=10.0)
+
+# Judge calls grade an already-finished response with a small completion
+# budget, but a cold local judge model may still need to load first, so the
+# read window is generous yet bounded well under the benchmark timeout.
+# Judge calls get a generous read timeout: a cold local judge model may need
+# to load first (llama-swap swap), and reasoning models can think for a while
+# before the first token.
+_JUDGE_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
 
 app = FastAPI(title="LLM Benchmark Dashboard")
 
@@ -71,6 +83,10 @@ class PresetCreate(BaseModel):
     prompt: str = ""
     description: str = ""
     steps: list[str] = []
+    grader: str = ""
+    expected_answer: str = ""
+    rubric: str = ""
+    test_cases: list[dict] = []
 
 
 class PresetUpdate(BaseModel):
@@ -80,6 +96,10 @@ class PresetUpdate(BaseModel):
     prompt: str = ""
     description: str = ""
     steps: list[str] = []
+    grader: str = ""
+    expected_answer: str = ""
+    rubric: str = ""
+    test_cases: list[dict] = []
 
 
 class ChainConfigCreate(BaseModel):
@@ -107,6 +127,19 @@ class ComparisonRequest(BaseModel):
     result_ids: list[str]
 
 
+class JudgeConfig(BaseModel):
+    endpoint_id: str = ""
+    model: str = ""
+
+
+class RegradeRequest(BaseModel):
+    """Filters for POST /api/regrade (batch re-grading of stored results)."""
+    preset: str | None = None
+    model: str | None = None
+    only_ungraded: bool = False
+    limit: int = Field(default=500, ge=1, le=5000)
+
+
 # ── Shared Chain Execution ────────────────────────────────
 
 def _step_to_dict(step: ChainStepResult) -> dict:
@@ -130,6 +163,8 @@ def _step_to_dict(step: ChainStepResult) -> dict:
             "total_time_ms": br.total_time_ms,
             "completion_tokens": br.completion_tokens,
             "prompt_tokens": br.prompt_tokens,
+            "quality_score": br.quality_score,
+            "grader_type": br.grader_type,
         }
     return data
 
@@ -230,6 +265,7 @@ async def _execute_chain(config_ids: list[str]):
                     preset_steps=preset.get("steps") or [preset.get("prompt", "Hello, how are you today?")],
                     max_tokens=cfg.max_tokens,
                     temperature=cfg.temperature,
+                    preset_grading=_grading_from_preset(preset),
                 ))
                 cancel_task = asyncio.create_task(cancel_event.wait())
                 done, _ = await asyncio.wait({bench_task, cancel_task},
@@ -360,6 +396,156 @@ async def _stream_chain_execution(config_ids: list[str]):
 
 # ── Shared Benchmark Logic ─────────────────────────────────
 
+def _normalize_base_url(url: str) -> str:
+    """Strip trailing slashes and a trailing /v1 from an endpoint base URL.
+
+    Users commonly paste the full API root (e.g. http://host:8888/v1), but the
+    app appends /v1/... paths itself; a stored /v1 would produce
+    /v1/v1/models and 404 on llama-swap and similar servers."""
+    url = (url or "").strip().rstrip("/")
+    if url.endswith("/v1"):
+        url = url[: -len("/v1")]
+    return url
+
+
+def _api_url(base_url: str, path: str) -> str:
+    """Build an OpenAI-style API URL: <normalized base>/v1/<path>."""
+    return f"{_normalize_base_url(base_url)}/v1/{path}"
+
+def _endpoint_headers(ep: EndpointConfig) -> dict:
+    """Headers for an endpoint API call: JSON content type, an Authorization
+    bearer when the endpoint has an API key, plus any stored extra headers.
+
+    Local servers (llama.cpp/llama-swap) often have no key; sending
+    "Bearer " with an empty token is an illegal HTTP header value."""
+    headers = {"Content-Type": "application/json"}
+    if ep.api_key:
+        headers["Authorization"] = f"Bearer {ep.api_key}"
+    try:
+        extra = json.loads(ep.extra_headers)
+        headers.update(extra)
+    except json.JSONDecodeError:
+        pass
+    return headers
+
+def _grading_from_preset(preset: dict) -> dict:
+    """Extract grading config from a preset dict (presets_as_dict entry).
+
+    Uses .get with ''/[] defaults so presets stored before the grading columns
+    existed still benchmark cleanly (they simply stay ungraded).
+    """
+    return {
+        "grader": preset.get("grader") or "",
+        "expected_answer": preset.get("expected_answer") or "",
+        "rubric": preset.get("rubric") or "",
+        "test_cases": preset.get("test_cases") or [],
+    }
+
+
+def _grade_deterministic(response: str, grading: dict) -> dict | None:
+    """Score *response* with a deterministic grader (sync; run via _db_sync).
+
+    With the 'code' grader and preset test_cases, composes the grader's
+    syntax-parse gate with sandboxed test execution: unparseable code keeps
+    its 0 score, otherwise the score is the test pass rate; per-test results
+    ride along as detail["tests"]. Code without test cases and all other
+    graders behave exactly like graders.grade_response.
+    """
+    g = graders.grade_response(
+        response,
+        grader=grading.get("grader") or "",
+        expected_answer=grading.get("expected_answer") or "",
+        rubric=grading.get("rubric") or "",
+    )
+    if g is None:
+        return None
+    if (grading.get("grader") or "").strip().lower() == "code" and grading.get("test_cases"):
+        # Code-test execution must never fail the benchmark run itself.
+        try:
+            code = code_runner.extract_code(response)
+            if code is None:
+                g["score"] = 0.0
+                g["detail"]["tests"] = {
+                    "ran": False, "pass_rate": 0.0, "results": [],
+                    "error": "no code found in response",
+                }
+            else:
+                tests = code_runner.run_test_cases(code, grading["test_cases"])
+                if tests["ran"]:
+                    # Syntax errors already gate the score to 0; otherwise
+                    # the pass rate is the score.
+                    g["score"] = g["score"] if g["score"] == 0 else tests["pass_rate"]
+                g["detail"]["tests"] = tests
+        except Exception:
+            logger.exception("Code-test execution failed; keeping parse score")
+    return g
+
+
+async def _judge_grade(result: BenchmarkResult, grading: dict) -> dict | None:
+    """Grade a completed result with the configured LLM judge.
+
+    Builds a USER:/ASSISTANT: transcript from the result's steps (or its
+    single prompt/response), asks the judge model for a strict-JSON verdict,
+    and returns {"score", "detail"} on success. Returns None when no judge
+    is configured, the judge endpoint is missing, or anything goes wrong —
+    a judge failure must never fail the benchmark run itself. *result* only
+    needs .steps/.prompt/.response, so the retro-grade path can pass an
+    equivalent attribute namespace instead of a full BenchmarkResult.
+    """
+    try:
+        cfg = await _db_sync(db.get_judge_config)
+        if not cfg:
+            return None
+        ep = await _db_sync(db.get_endpoint, cfg["endpoint_id"])
+        if not ep:
+            logger.warning("Judge endpoint %r not found; skipping judge grading",
+                           cfg["endpoint_id"])
+            return None
+        if result.steps:
+            transcript = "\n\n".join(
+                f"USER: {s.get('prompt', '')}\n\nASSISTANT: {s.get('response', '')}"
+                for s in result.steps
+            )
+        else:
+            transcript = f"USER: {result.prompt}\n\nASSISTANT: {result.response}"
+        prompt_text = judge.build_judge_prompt(transcript, grading.get("rubric") or "")
+        payload = {
+            "model": cfg["model"],
+            "messages": [{"role": "user", "content": prompt_text}],
+            "temperature": 0,
+            # Generous headroom: thinking models spend tokens reasoning before
+            # emitting the JSON verdict; a small cap yields empty content.
+            "max_tokens": 2048,
+            "stream": False,
+        }
+        async with httpx.AsyncClient(timeout=_JUDGE_TIMEOUT) as client:
+            resp = await client.post(_api_url(ep.base_url, "chat/completions"),
+                                     json=payload, headers=_endpoint_headers(ep))
+        resp.raise_for_status()
+        msg = (resp.json().get("choices") or [{}])[0].get("message") or {}
+        content = msg.get("content") or ""
+        if not content.strip():
+            # Thinking models may put the whole reply into reasoning_content.
+            content = msg.get("reasoning_content") or ""
+        verdict = judge.parse_verdict(content)
+        if verdict is None:
+            logger.warning("Judge returned an unparseable verdict (first 300 chars): %r",
+                           content[:300])
+            return None
+        return {
+            "score": verdict["overall"],
+            "detail": {
+                "dimensions": verdict["dimensions"],
+                "rationale": verdict["rationale"],
+                "judge_model": cfg["model"],
+                "judge_endpoint": ep.name,
+            },
+        }
+    except Exception:
+        logger.warning("Judge grading failed; result stays ungraded", exc_info=True)
+        return None
+
+
 async def _run_single_benchmark(
     endpoint: EndpointConfig,
     model: str,
@@ -368,6 +554,7 @@ async def _run_single_benchmark(
     preset_prompt: str | None = None,
     max_tokens: int = 2048,
     temperature: float = 0.7,
+    preset_grading: dict | None = None,
 ) -> BenchmarkResult:
     """Run a streaming benchmark (one or more prompt steps) and return the result.
 
@@ -381,16 +568,7 @@ async def _run_single_benchmark(
     if preset_steps is None:
         preset_steps = [preset_prompt] if preset_prompt else [""]
 
-    headers = {"Content-Type": "application/json"}
-    if endpoint.api_key:
-        # Local servers (llama.cpp/llama-swap) often have no key; sending
-        # "Bearer " with an empty token is an illegal HTTP header value.
-        headers["Authorization"] = f"Bearer {endpoint.api_key}"
-    try:
-        extra = json.loads(endpoint.extra_headers)
-        headers.update(extra)
-    except json.JSONDecodeError:
-        pass
+    headers = _endpoint_headers(endpoint)
 
     result = BenchmarkResult(
         endpoint_id=endpoint.id,
@@ -442,7 +620,7 @@ async def _run_single_benchmark(
         step_completion_tokens = 0
         done = False
         sse_buffer = ""
-        async with client.stream("POST", f"{endpoint.base_url}/v1/chat/completions",
+        async with client.stream("POST", _api_url(endpoint.base_url, "chat/completions"),
                                  json=payload, headers=headers) as resp:
             if resp.status_code >= 400:
                 await resp.aread()
@@ -555,6 +733,29 @@ async def _run_single_benchmark(
         result.tokens_per_second = result.completion_tokens / (result.total_time_ms / 1000)
     result.created_at = datetime.datetime.now().isoformat()
 
+    # Quality-grade the final response when the preset defines a grader.
+    # Grading must never fail the benchmark run itself, so guard defensively
+    # even though grade_response() already swallows grader exceptions.
+    grading = preset_grading or {}
+    grader_name = (grading.get("grader") or "").strip().lower()
+    if grader_name not in ("", "none"):
+        if grader_name == "judge":
+            g = await _judge_grade(result, grading)
+        else:
+            try:
+                g = await _db_sync(_grade_deterministic, result.response, grading)
+            except Exception:
+                logger.exception("Quality grading failed for result %s", result.id)
+                g = None
+        if g is not None:
+            result.quality_score = g["score"]
+            # The judge verdict carries no "grader" key; use the config name.
+            result.grader_type = grader_name if grader_name == "judge" else g["grader"]
+            result.quality_detail = g["detail"]
+            result.quality_max = 1.0
+            if grader_name == "judge":
+                result.judge_model = g["detail"]["judge_model"]
+
     await _db_sync(db.save_result, result)
     return result
 
@@ -587,7 +788,9 @@ async def create_preset(data: PresetCreate):
     if not steps:
         raise HTTPException(400, "Preset must have at least one prompt step")
     prompt = steps[0]
-    p = PromptPreset(key=data.key, name=data.name, prompt=prompt, description=data.description, steps=steps)
+    p = PromptPreset(key=data.key, name=data.name, prompt=prompt, description=data.description, steps=steps,
+                     grader=data.grader, expected_answer=data.expected_answer, rubric=data.rubric,
+                     test_cases=data.test_cases)
     return db.save_preset(p)
 
 
@@ -599,7 +802,9 @@ async def update_preset(preset_id: str, data: PresetUpdate):
     if not steps:
         raise HTTPException(400, "Preset must have at least one prompt step")
     prompt = steps[0]
-    p = PromptPreset(id=data.id, key=data.key, name=data.name, prompt=prompt, description=data.description, steps=steps)
+    p = PromptPreset(id=data.id, key=data.key, name=data.name, prompt=prompt, description=data.description, steps=steps,
+                     grader=data.grader, expected_answer=data.expected_answer, rubric=data.rubric,
+                     test_cases=data.test_cases)
     return db.save_preset(p)
 
 
@@ -618,14 +823,14 @@ async def get_endpoints():
 
 @app.post("/api/endpoints")
 async def create_endpoint(data: EndpointCreate):
-    ep = EndpointConfig(name=data.name, base_url=data.base_url.rstrip("/"),
+    ep = EndpointConfig(name=data.name, base_url=_normalize_base_url(data.base_url),
                         api_key=data.api_key, extra_headers=data.extra_headers)
     return db.save_endpoint(ep)
 
 
 @app.put("/api/endpoints/{ep_id}")
 async def update_endpoint(ep_id: str, data: EndpointUpdate):
-    ep = EndpointConfig(id=data.id, name=data.name, base_url=data.base_url.rstrip("/"),
+    ep = EndpointConfig(id=data.id, name=data.name, base_url=_normalize_base_url(data.base_url),
                         api_key=data.api_key, extra_headers=data.extra_headers)
     return db.save_endpoint(ep)
 
@@ -642,18 +847,11 @@ async def get_models(endpoint_id: str):
     if not ep:
         raise HTTPException(404, "Endpoint not found")
 
-    headers = {}
-    if ep.api_key:
-        headers["Authorization"] = f"Bearer {ep.api_key}"
-    try:
-        extra = json.loads(ep.extra_headers)
-        headers.update(extra)
-    except json.JSONDecodeError:
-        pass
+    headers = _endpoint_headers(ep)
 
     async with httpx.AsyncClient(timeout=15) as client:
         try:
-            r = await client.get(f"{ep.base_url}/v1/models", headers=headers)
+            r = await client.get(_api_url(ep.base_url, "models"), headers=headers)
             r.raise_for_status()
             data = r.json()
             models = data.get("data", [])
@@ -744,6 +942,7 @@ async def run_benchmark(data: BenchmarkRun):
         preset_steps=preset.get("steps") or [preset["prompt"]],
         max_tokens=data.max_tokens,
         temperature=data.temperature,
+        preset_grading=_grading_from_preset(preset),
     )
     return result
 
@@ -791,6 +990,172 @@ async def delete_result(result_id: str):
 async def delete_all_results():
     db.delete_all_results()
     return {"ok": True}
+
+
+# ── Quality Grading ─────────────────────────────────────────
+
+@app.post("/api/grade/{result_id}")
+async def grade_result(result_id: str):
+    """Re-grade a stored result against its preset's grader configuration.
+
+    The preset is matched by display name; the grader runs on the stored
+    response and score + detail are persisted on the result.
+    """
+    r = db.get_result(result_id)
+    if not r:
+        raise HTTPException(404, "Result not found")
+    matches = [p for p in db.list_presets() if p.name == r.get("preset_name", "")]
+    if not matches:
+        raise HTTPException(404, "No preset matches this result")
+    preset = matches[0]
+    if (preset.grader or "").strip().lower() in ("", "none"):
+        raise HTTPException(400, "Preset has no grader configured")
+    if (preset.grader or "").strip().lower() == "judge":
+        # LLM-as-judge: grade against the stored steps/response. A missing or
+        # unreachable judge surfaces as 502 so the UI can show a real error
+        # (inline benchmark runs just stay ungraded instead).
+        result_like = SimpleNamespace(
+            steps=r.get("steps") or [],
+            prompt=r.get("prompt", ""),
+            response=r.get("response", ""),
+        )
+        g = await _judge_grade(result_like, {"rubric": preset.rubric, "grader": "judge"})
+        if g is None:
+            raise HTTPException(502, "Judge grading failed (is a judge model configured and reachable?)")
+        db.update_result_quality(result_id, g["score"], g["detail"], "judge",
+                                 judge_model=g["detail"].get("judge_model", ""))
+        return db.get_result(result_id)
+    grading = {
+        "grader": preset.grader,
+        "expected_answer": preset.expected_answer,
+        "rubric": preset.rubric,
+        "test_cases": preset.test_cases or [],
+    }
+    g = await _db_sync(_grade_deterministic, r.get("response", ""), grading)
+    if g is None:
+        raise HTTPException(400, "Unknown grader")
+    db.update_result_quality(result_id, g["score"], g["detail"], g["grader"])
+    return db.get_result(result_id)
+
+
+@app.post("/api/regrade")
+async def regrade_results(data: RegradeRequest):
+    """Batch re-grade stored results against their presets' current grader config.
+
+    Only successful results with a matching grader-configured preset are
+    graded; everything else is counted as skipped. Judge presets re-run the
+    judge per result; deterministic presets grade via the thread pool. A
+    grading that returns None (unknown grader, judge not configured/failed)
+    counts as failed and is reported in `errors` (capped at 20).
+    """
+    results = await _db_sync(db.list_results_filter, data.limit, data.model,
+                             data.preset, None, None)
+    presets_by_name = {p.name: p for p in db.list_presets()}
+    total = updated = skipped = failed = 0
+    errors = []
+    for r in results:
+        total += 1
+        if not r.success:
+            skipped += 1
+            continue
+        if data.only_ungraded and r.quality_score is not None:
+            skipped += 1
+            continue
+        preset = presets_by_name.get(r.preset_name)
+        if preset is None or (preset.grader or "").strip() in ("", "none"):
+            skipped += 1
+            continue
+        grading = {
+            "grader": preset.grader,
+            "expected_answer": preset.expected_answer,
+            "rubric": preset.rubric,
+            "test_cases": preset.test_cases or [],
+        }
+        if (preset.grader or "").strip().lower() == "judge":
+            g = await _judge_grade(r, grading)
+            grader_out = "judge"
+            judge_model = (g or {}).get("detail", {}).get("judge_model", "") if g else ""
+        else:
+            g = await _db_sync(_grade_deterministic, r.response, grading)
+            grader_out = (g or {}).get("grader", "")
+            judge_model = ""
+        if g is None:
+            failed += 1
+            if len(errors) < 20:
+                errors.append({"result_id": r.id, "preset": r.preset_name,
+                               "error": "grading returned None"})
+            continue
+        db.update_result_quality(r.id, g["score"], g["detail"], grader_out,
+                                 judge_model=judge_model)
+        updated += 1
+    return {"total": total, "updated": updated, "skipped": skipped,
+            "failed": failed, "errors": errors}
+
+
+# ── Judge Configuration ───────────────────────────────────────
+
+@app.get("/api/judge")
+async def get_judge():
+    cfg = db.get_judge_config()
+    if not cfg:
+        return {"endpoint_id": "", "model": "", "endpoint_name": ""}
+    ep = db.get_endpoint(cfg["endpoint_id"])
+    return {
+        "endpoint_id": cfg["endpoint_id"],
+        "model": cfg["model"],
+        "endpoint_name": ep.name if ep else "",
+    }
+
+
+@app.post("/api/judge")
+async def set_judge(data: JudgeConfig):
+    if not data.endpoint_id or not data.model:
+        db.clear_judge_config()
+        return {"ok": True, "configured": False}
+    ep = db.get_endpoint(data.endpoint_id)
+    if not ep:
+        raise HTTPException(404, "Endpoint not found")
+    db.save_judge_config(data.endpoint_id, data.model)
+    return {"ok": True, "configured": True, "endpoint_name": ep.name, "model": data.model}
+
+
+@app.post("/api/test-judge")
+async def test_judge():
+    """Diagnostic probe: send a tiny grading request to the configured judge
+    and return the raw reply so verdict problems are visible in the UI
+    instead of silently leaving results ungraded."""
+    cfg = db.get_judge_config()
+    if not cfg:
+        raise HTTPException(400, "No judge configured")
+    ep = db.get_endpoint(cfg["endpoint_id"])
+    if not ep:
+        raise HTTPException(404, "Judge endpoint not found")
+    base = {"model": cfg["model"], "endpoint": ep.name}
+    prompt_text = judge.build_judge_prompt(
+        "USER: What is 2 + 2?\n\nASSISTANT: 2 + 2 = 4.",
+        "Test rubric: score correctness on a 1-10 scale.",
+    )
+    try:
+        payload = {
+            "model": cfg["model"],
+            "messages": [{"role": "user", "content": prompt_text}],
+            "temperature": 0,
+            "max_tokens": 2048,
+            "stream": False,
+        }
+        async with httpx.AsyncClient(timeout=_JUDGE_TIMEOUT) as client:
+            resp = await client.post(_api_url(ep.base_url, "chat/completions"),
+                                     json=payload, headers=_endpoint_headers(ep))
+        resp.raise_for_status()
+        msg = (resp.json().get("choices") or [{}])[0].get("message") or {}
+        raw = msg.get("content") or msg.get("reasoning_content") or ""
+        verdict = judge.parse_verdict(raw)
+        return {**base, "ok": verdict is not None, "verdict": verdict,
+                "raw_excerpt": raw[:800],
+                "error": None if verdict is not None else
+                "Could not parse a verdict from the judge reply (see raw excerpt)"}
+    except Exception as e:
+        return {**base, "ok": False, "verdict": None, "raw_excerpt": "", "error": str(e)}
 
 
 # ── Comparison ──────────────────────────────────────────────

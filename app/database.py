@@ -8,9 +8,20 @@ import sqlite3
 import os
 import uuid
 from contextlib import contextmanager
+from dataclasses import fields
 from typing import List
 
 logger = logging.getLogger(__name__)
+
+
+def _filtered_for(cls, d: dict) -> dict:
+    """Keep only keys that are fields of *cls*.
+
+    Databases written by older experiments can carry extra columns (e.g.
+    endpoints.is_judge, results.source); row dicts are filtered so dataclass
+    construction never breaks on unknown legacy columns."""
+    valid = {f.name for f in fields(cls)}
+    return {k: v for k, v in d.items() if k in valid}
 
 from .models import EndpointConfig, PromptPreset, ChainConfig, BenchmarkResult, ChainRunResult, ChainStepResult
 
@@ -28,7 +39,52 @@ SEED_PRESETS = [
      "prompt": "Write a comprehensive essay about the history and impact of the internet, covering its origins in the 1960s, the rise of the World Wide Web, the dot-com bubble, social media, and the modern era. Include key dates and figures."},
     {"key": "translation", "name": "Translation", "description": "Round-trip translation — tests multilingual ability.",
      "prompt": 'Translate the following English paragraph into French, then back into English: "The quick brown fox jumps over the lazy dog." Show each step.'},
+    # Added in seed version 2 — graded capability presets.
+    {"key": "math", "name": "Math Word Problem", "description": "Two-step arithmetic — tests numeric reasoning.",
+     "grader": "answer", "expected_answer": "12",
+     "prompt": "A shop sells apples at 3 for $2. How much do 18 apples cost, in dollars? Think step by step, then end your reply with 'Answer: <number>'."},
+    {"key": "riddle", "name": "Trick Question", "description": "Classic bat-and-ball riddle — tests careful reasoning over pattern-matching.",
+     "grader": "answer", "expected_answer": "5",
+     "prompt": "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost, in cents? Think carefully, then end your reply with 'Answer: <number>'."},
+    {"key": "instruction", "name": "Instruction Following", "description": "Response must include required terms — tests prompt compliance.",
+     "grader": "contains", "expected_answer": "resolver, cache, ttl",
+     "prompt": "Explain how DNS resolution works in two or three short paragraphs. Your explanation must include all of these terms: resolver, cache, TTL."},
+    {"key": "json", "name": "Structured JSON", "description": "Strict machine-readable output — tests format compliance.",
+     "grader": "json", "rubric": "keys=name,port,enabled,tags",
+     "prompt": 'Return ONLY a valid JSON object — no markdown fences, no explanation. It must describe a service using exactly these keys: name (string "bench-mock"), port (integer 9090), enabled (boolean true), tags (array of strings).'},
+    {"key": "memory", "name": "Context Memory", "description": "Two-turn conversation — tests context retention across turns.",
+     "grader": "answer", "expected_answer": "Christian",
+     "prompt": "My name is Christian. Acknowledge this briefly.",
+     "steps": ["My name is Christian. Acknowledge this briefly.",
+               "What is my name? Reply with just the name and nothing else."]},
+    # Added in seed version 3 — the judge-graded open-ended preset.
+    {"key": "open_ended", "name": "Open Question (Judge)", "description": "Open-ended explanation — graded by the configured judge model (⚙ Judge).",
+     "grader": "judge", "rubric": "",
+     "prompt": "Explain the difference between TCP and UDP to a junior developer. Cover reliability, ordering, and typical use cases, and state when you would choose each."},
+    # Added in seed version 4 — code execution + chrF translation presets.
+    {"key": "code_tests", "name": "Code Tests (Execution)",
+     "description": "Write is_palindrome — verified by executing test cases in a sandbox.",
+     "grader": "code",
+     "prompt": "Write a Python function is_palindrome(s) that returns True if the string is a palindrome, ignoring case, spaces and punctuation. Provide only the function inside a single Python code block.",
+     "test_cases": [
+         {"name": "abba", "call": "is_palindrome('Abba')", "expected": "True", "match": "exact"},
+         {"name": "not palindrome", "call": "is_palindrome('hello')", "expected": "False", "match": "exact"},
+         {"name": "sentence with punctuation", "call": "is_palindrome('A man, a plan, a canal: Panama')", "expected": "True", "match": "exact"},
+     ]},
+    {"key": "translation_fr", "name": "Translation FR (chrF)",
+     "description": "English→French translation — scored with chrF against a reference.",
+     "grader": "chrf", "expected_answer": "Le rapide renard brun saute par-dessus le chien paresseux.",
+     "prompt": 'Translate the following sentence into French. Reply with ONLY the translation, nothing else: "The quick brown fox jumps over the lazy dog."'},
+    {"key": "translation_de", "name": "Translation DE (chrF)",
+     "description": "English→German translation — scored with chrF against a reference.",
+     "grader": "chrf", "expected_answer": "Der schnelle braune Fuchs springt über den faulen Hund.",
+     "prompt": 'Translate the following sentence into German. Reply with ONLY the translation, nothing else: "The quick brown fox jumps over the lazy dog."'},
 ]
+
+# Seed version: bumped whenever SEED_PRESETS gains new presets so existing
+# DBs pick them up. A marker row in the meta table records which versions a
+# DB has already received — presets a user deleted are never re-added.
+CURRENT_SEED_VERSION = 4
 
 
 def init_db() -> None:
@@ -127,6 +183,16 @@ def init_db() -> None:
             ("results", "tokens_estimated", "INTEGER NOT NULL DEFAULT 0"),
             ("presets", "steps", "TEXT NOT NULL DEFAULT '[]'"),
             ("results", "steps", "TEXT NOT NULL DEFAULT '[]'"),
+            # Quality grading (Phase 1); quality_score NULL = ungraded
+            ("results", "quality_score", "REAL"),
+            ("results", "quality_max", "REAL NOT NULL DEFAULT 1.0"),
+            ("results", "quality_detail", "TEXT"),
+            ("results", "grader_type", "TEXT NOT NULL DEFAULT ''"),
+            ("results", "judge_model", "TEXT NOT NULL DEFAULT ''"),
+            ("presets", "grader", "TEXT NOT NULL DEFAULT ''"),
+            ("presets", "expected_answer", "TEXT NOT NULL DEFAULT ''"),
+            ("presets", "rubric", "TEXT NOT NULL DEFAULT ''"),
+            ("presets", "test_cases", "TEXT NOT NULL DEFAULT '[]'"),
         ]:
             try:
                 conn.execute(f"ALTER TABLE {col_def[0]} ADD COLUMN {col_def[1]} {col_def[2]}")
@@ -170,12 +236,65 @@ def init_db() -> None:
         row = conn.execute("SELECT COUNT(*) FROM presets").fetchone()
         if row[0] == 0:
             for p in SEED_PRESETS:
-                preset = PromptPreset(key=p["key"], name=p["name"], prompt=p["prompt"], description=p["description"])
-                conn.execute(
-                    "INSERT INTO presets (id, key, name, prompt, description) VALUES (?,?,?,?,?)",
-                    (preset.id, preset.key, preset.name, preset.prompt, preset.description),
-                )
+                _insert_seed_preset(conn, p)
             conn.commit()
+
+        # Backfill seed-preset graders for pre-grading DBs: only when the stored
+        # grader is '' (never configured; an explicit 'none' counts as user-set).
+        seed_graders = {
+            "simple": {"grader": "refusal"},
+            "code": {"grader": "code"},
+            "reasoning": {"grader": "answer", "expected_answer": "9"},
+            "long": {"grader": "length", "rubric": "min=1500"},
+            "translation": {"grader": "answer",
+                            "expected_answer": "The quick brown fox jumps over the lazy dog."},
+        }
+        for key, grading in seed_graders.items():
+            row = conn.execute("SELECT id FROM presets WHERE key=? AND grader=''", (key,)).fetchone()
+            if row is not None:
+                conn.execute(
+                    "UPDATE presets SET grader=?, expected_answer=?, rubric=? WHERE id=?",
+                    (grading["grader"], grading.get("expected_answer", ""),
+                     grading.get("rubric", ""), row["id"]),
+                )
+        conn.commit()
+
+        # Add presets introduced after a DB was first created. The meta
+        # seed_version marker keeps user-deleted presets from resurrecting.
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        ver_row = conn.execute("SELECT value FROM meta WHERE key='seed_version'").fetchone()
+        try:
+            seed_version = int(ver_row["value"]) if ver_row else 0
+        except (TypeError, ValueError):
+            seed_version = 0
+        if seed_version < CURRENT_SEED_VERSION:
+            for p in SEED_PRESETS:
+                if conn.execute("SELECT 1 FROM presets WHERE key=?", (p["key"],)).fetchone():
+                    continue  # user already has (possibly customized) it
+                _insert_seed_preset(conn, p)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('seed_version', ?)",
+                (str(CURRENT_SEED_VERSION),),
+            )
+            conn.commit()
+
+
+def _insert_seed_preset(conn, p: dict) -> None:
+    """Insert one SEED_PRESETS entry with its grading config and steps."""
+    steps = p.get("steps") or []
+    preset = PromptPreset(
+        key=p["key"], name=p["name"], prompt=p.get("prompt", ""),
+        description=p["description"], steps=steps,
+        grader=p.get("grader", ""), expected_answer=p.get("expected_answer", ""),
+        rubric=p.get("rubric", ""), test_cases=p.get("test_cases") or [],
+    )
+    conn.execute(
+        "INSERT INTO presets (id, key, name, prompt, description, steps, grader, expected_answer, rubric, test_cases) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (preset.id, preset.key, preset.name, preset.prompt, preset.description,
+         json.dumps(preset.steps), preset.grader, preset.expected_answer, preset.rubric,
+         json.dumps(preset.test_cases)),
+    )
 
 
 @contextmanager
@@ -208,7 +327,7 @@ def save_endpoint(ep: EndpointConfig) -> EndpointConfig:
 def list_endpoints() -> List[EndpointConfig]:
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM endpoints ORDER BY rowid DESC").fetchall()
-    return [EndpointConfig(**dict(r)) for r in rows]
+    return [EndpointConfig(**_filtered_for(EndpointConfig, dict(r))) for r in rows]
 
 
 def get_endpoint(ep_id: str) -> EndpointConfig | None:
@@ -216,7 +335,7 @@ def get_endpoint(ep_id: str) -> EndpointConfig | None:
         row = conn.execute("SELECT * FROM endpoints WHERE id=?", (ep_id,)).fetchone()
     if row is None:
         return None
-    return EndpointConfig(**dict(row))
+    return EndpointConfig(**_filtered_for(EndpointConfig, dict(row)))
 
 
 def delete_endpoint(ep_id: str) -> None:
@@ -225,10 +344,59 @@ def delete_endpoint(ep_id: str) -> None:
         conn.commit()
 
 
+# ── Judge config ───────────────────────────────────────────
+
+JUDGE_ENDPOINT_KEY = "judge_endpoint_id"
+JUDGE_MODEL_KEY = "judge_model"
+
+
+def get_judge_config() -> dict | None:
+    """Return {'endpoint_id', 'model'} for the configured judge, or None.
+
+    None is also returned on a missing meta table (pre-Phase-1 DBs)."""
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM meta WHERE key IN (?, ?)",
+                (JUDGE_ENDPOINT_KEY, JUDGE_MODEL_KEY),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    values = {r["key"]: r["value"] or "" for r in rows}
+    endpoint_id = values.get(JUDGE_ENDPOINT_KEY, "")
+    model = values.get(JUDGE_MODEL_KEY, "")
+    if endpoint_id and model:
+        return {"endpoint_id": endpoint_id, "model": model}
+    return None
+
+
+def save_judge_config(endpoint_id: str, model: str) -> None:
+    """Store the judge endpoint id and model in the meta table."""
+    with get_conn() as conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            [(JUDGE_ENDPOINT_KEY, endpoint_id), (JUDGE_MODEL_KEY, model)],
+        )
+        conn.commit()
+
+
+def clear_judge_config() -> None:
+    """Remove the judge configuration from the meta table."""
+    with get_conn() as conn:
+        try:
+            conn.execute(
+                "DELETE FROM meta WHERE key IN (?, ?)",
+                (JUDGE_ENDPOINT_KEY, JUDGE_MODEL_KEY),
+            )
+        except sqlite3.OperationalError:
+            return  # meta table missing — nothing to clear
+        conn.commit()
+
+
 # ── Presets ────────────────────────────────────────────────
 
 def _row_to_preset(row) -> PromptPreset:
-    """Map a presets row to the dataclass, decoding the steps JSON
+    """Map a presets row to the dataclass, decoding the steps/test_cases JSON
     and falling back to [prompt] when steps is empty."""
     d = dict(row)
     try:
@@ -238,7 +406,12 @@ def _row_to_preset(row) -> PromptPreset:
     if not steps and d.get("prompt"):
         steps = [d["prompt"]]
     d["steps"] = steps
-    return PromptPreset(**d)
+    try:
+        test_cases = json.loads(d.pop("test_cases", "[]") or "[]")
+    except json.JSONDecodeError:
+        test_cases = []
+    d["test_cases"] = test_cases
+    return PromptPreset(**_filtered_for(PromptPreset, d))
 
 
 def list_presets() -> List[PromptPreset]:
@@ -250,8 +423,10 @@ def list_presets() -> List[PromptPreset]:
 def save_preset(p: PromptPreset) -> PromptPreset:
     with get_conn() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO presets (id, key, name, prompt, description, steps) VALUES (?,?,?,?,?,?)",
-            (p.id, p.key, p.name, p.prompt, p.description, json.dumps(p.steps)),
+            "INSERT OR REPLACE INTO presets (id, key, name, prompt, description, steps, "
+            "grader, expected_answer, rubric, test_cases) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (p.id, p.key, p.name, p.prompt, p.description, json.dumps(p.steps),
+             p.grader, p.expected_answer, p.rubric, json.dumps(p.test_cases)),
         )
         conn.commit()
     return p
@@ -274,6 +449,10 @@ def presets_as_dict() -> dict:
             "prompt": p.prompt,
             "description": p.description,
             "steps": p.steps,
+            "grader": p.grader,
+            "expected_answer": p.expected_answer,
+            "rubric": p.rubric,
+            "test_cases": p.test_cases,
         }
     return result
 
@@ -292,7 +471,7 @@ def _row_to_chain_config(row) -> ChainConfig:
     if not models and legacy_model:
         models = [legacy_model]
     d["models"] = models
-    return ChainConfig(**d)
+    return ChainConfig(**_filtered_for(ChainConfig, d))
 
 
 def get_chain_config(cfg_id: str) -> ChainConfig | None:
@@ -338,24 +517,28 @@ def save_result(r: BenchmarkResult) -> BenchmarkResult:
                 id, endpoint_id, endpoint_name, model, preset_name,
                 prompt, response, prompt_tokens, completion_tokens, total_tokens,
                 time_to_first_token_ms, total_time_ms, tokens_per_second, output_length, created_at,
-                success, error, error_category, status_code, tokens_estimated, steps
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                success, error, error_category, status_code, tokens_estimated, steps,
+                quality_score, quality_max, quality_detail, grader_type, judge_model
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (r.id, r.endpoint_id, r.endpoint_name, r.model, r.preset_name,
              r.prompt, r.response, r.prompt_tokens, r.completion_tokens, r.total_tokens,
              r.time_to_first_token_ms, r.total_time_ms, r.tokens_per_second,
              r.output_length, r.created_at,
              1 if r.success else 0, r.error, r.error_category, r.status_code,
-             1 if r.tokens_estimated else 0, json.dumps(r.steps)),
+             1 if r.tokens_estimated else 0, json.dumps(r.steps),
+             r.quality_score, r.quality_max,
+             json.dumps(r.quality_detail) if r.quality_detail is not None else None,
+             r.grader_type, r.judge_model),
         )
         conn.commit()
     return r
 
 
 def _row_to_benchmark_result(d: dict) -> BenchmarkResult:
-    """Decode the steps JSON column before constructing BenchmarkResult.
+    """Decode the steps/quality_detail JSON columns before constructing BenchmarkResult.
 
-    Accepts steps as a JSON string (raw DB row), an already-decoded list
-    (e.g. from get_result), or missing/None."""
+    Accepts steps/quality_detail as JSON strings (raw DB row), already-decoded
+    values (e.g. from get_result), or missing/None."""
     steps = d.get("steps")
     if isinstance(steps, str):
         try:
@@ -363,7 +546,14 @@ def _row_to_benchmark_result(d: dict) -> BenchmarkResult:
         except json.JSONDecodeError:
             steps = []
     d["steps"] = steps if isinstance(steps, list) else []
-    return BenchmarkResult(**d)
+    quality_detail = d.get("quality_detail")
+    if isinstance(quality_detail, str):
+        try:
+            quality_detail = json.loads(quality_detail or "null")
+        except json.JSONDecodeError:
+            quality_detail = None
+    d["quality_detail"] = quality_detail if isinstance(quality_detail, dict) else None
+    return BenchmarkResult(**_filtered_for(BenchmarkResult, d))
 
 
 def list_results(limit: int = 200) -> List[BenchmarkResult]:
@@ -378,6 +568,21 @@ def delete_result(result_id: str) -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM results WHERE id=?", (result_id,))
         conn.commit()
+
+
+def update_result_quality(result_id: str, score: float, detail: dict | None, grader_type: str,
+                          judge_model: str = "") -> bool:
+    """Store a quality grade on an existing result (e.g. retroactive re-grading).
+
+    Returns True when the result row was found and updated."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE results SET quality_score=?, quality_max=1.0, quality_detail=?, grader_type=?, judge_model=? WHERE id=?",
+            (score, json.dumps(detail) if detail is not None else None, grader_type,
+             judge_model, result_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
 
 # ── Filtered listing ───────────────────────────────────────
@@ -433,7 +638,8 @@ def list_results_compact(limit: int = 200) -> list[dict]:
             """
             SELECT id, endpoint_name, model, preset_name,
                    total_time_ms, tokens_per_second, completion_tokens,
-                   prompt_tokens, output_length, created_at
+                   prompt_tokens, output_length, created_at,
+                   quality_score, grader_type
             FROM results
             ORDER BY created_at DESC LIMIT ?
             """, (limit,)
@@ -449,7 +655,10 @@ def list_results_history(
     from_date: str | None = None,
     to_date: str | None = None,
 ) -> list[dict]:
-    """Compact listing for the history table — no prompt/response bodies."""
+    """Compact listing for the history table — no prompt/response bodies.
+
+    quality_detail IS included (decoded) so the UI can show judge opinions
+    and grader detail inline without fetching each result."""
     where, params = _build_filter(model, preset, endpoint, from_date, to_date)
     params.append(limit)
     with get_conn() as conn:
@@ -457,13 +666,22 @@ def list_results_history(
             f"""
             SELECT id, endpoint_id, endpoint_name, model, preset_name,
                    total_time_ms, time_to_first_token_ms, tokens_per_second,
-                   completion_tokens, output_length, created_at, success, error
+                   completion_tokens, output_length, created_at, success, error,
+                   quality_score, grader_type, quality_detail
             FROM results{where}
             ORDER BY created_at DESC LIMIT ?
             """,
             params,
         ).fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["quality_detail"] = json.loads(d.get("quality_detail") or "null")
+        except (json.JSONDecodeError, TypeError):
+            d["quality_detail"] = None
+        out.append(d)
+    return out
 
 
 def get_result(result_id: str) -> dict | None:
@@ -477,6 +695,10 @@ def get_result(result_id: str) -> dict | None:
         d["steps"] = json.loads(d.get("steps", "[]") or "[]")
     except json.JSONDecodeError:
         d["steps"] = []
+    try:
+        d["quality_detail"] = json.loads(d.get("quality_detail") or "null")
+    except (json.JSONDecodeError, TypeError):
+        d["quality_detail"] = None
     return d
 
 
@@ -514,7 +736,9 @@ def get_summary() -> dict:
                 "best_tps_model": "",
                 "worst_tps": 0,
                 "worst_tps_model": "",
+                "avg_quality": None,
                 "model_stats": [],
+                "preset_stats": [],
             }
 
         row = conn.execute(
@@ -522,7 +746,8 @@ def get_summary() -> dict:
             SELECT
                 AVG(total_time_ms) as avg_latency_ms,
                 AVG(time_to_first_token_ms) as avg_ttfb_ms,
-                AVG(tokens_per_second) as avg_tps
+                AVG(tokens_per_second) as avg_tps,
+                ROUND(AVG(quality_score), 3) as avg_quality
             FROM results WHERE success = 1
             """
         ).fetchone()
@@ -550,13 +775,36 @@ def get_summary() -> dict:
                     AVG(time_to_first_token_ms) as avg_ttfb_ms,
                     AVG(tokens_per_second) as avg_tps,
                     MIN(total_time_ms) as min_latency,
-                    MAX(total_time_ms) as max_latency
+                    MAX(total_time_ms) as max_latency,
+                    ROUND(AVG(quality_score), 3) as avg_quality
                 FROM results WHERE model = ? AND success = 1
                 """, (model_name,)
             ).fetchone()
             sd = dict(stat)
             sd["model"] = model_name
             model_stats.append(sd)
+
+        preset_stats = []
+        presets = conn.execute(
+            """
+            SELECT
+                preset_name,
+                COUNT(*) as count,
+                ROUND(AVG(total_time_ms), 2) as avg_latency_ms,
+                ROUND(AVG(tokens_per_second), 2) as avg_tps,
+                ROUND(AVG(quality_score), 3) as avg_quality
+            FROM results WHERE success = 1
+            GROUP BY preset_name ORDER BY preset_name ASC
+            """
+        ).fetchall()
+        for p in presets:
+            preset_stats.append({
+                "preset": p["preset_name"],
+                "count": p["count"],
+                "avg_latency_ms": p["avg_latency_ms"],
+                "avg_tps": p["avg_tps"],
+                "avg_quality": p["avg_quality"],
+            })
 
         return {
             "total_runs": total_runs,
@@ -570,7 +818,9 @@ def get_summary() -> dict:
             "best_tps_model": best[0] if best else "",
             "worst_tps": round(worst[1], 2) if worst else 0,
             "worst_tps_model": worst[0] if worst else "",
+            "avg_quality": d["avg_quality"],
             "model_stats": model_stats,
+            "preset_stats": preset_stats,
         }
 
 
@@ -606,7 +856,8 @@ def get_trends(
             AVG(total_time_ms) as avg_latency_ms,
             AVG(time_to_first_token_ms) as avg_ttfb_ms,
             AVG(tokens_per_second) as avg_tps,
-            AVG(completion_tokens) as avg_tokens
+            AVG(completion_tokens) as avg_tokens,
+            AVG(quality_score) as avg_quality
         FROM results{where}
         GROUP BY period
         ORDER BY period ASC
@@ -676,7 +927,7 @@ def _row_to_chain_run(d: dict) -> ChainRunResult:
     d["config_ids"] = json.loads(d["config_ids"])
     for k in _PROGRESS_COLS:
         d.pop(k, None)
-    return ChainRunResult(**d)
+    return ChainRunResult(**_filtered_for(ChainRunResult, d))
 
 
 def list_chain_runs(limit: int = 100) -> List[ChainRunResult]:

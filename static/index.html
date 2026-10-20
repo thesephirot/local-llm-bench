@@ -74,6 +74,7 @@ canvas[id^="chart"]{width:100%!important;height:220px!important;max-height:220px
       <div><label class="block text-xs text-gray-400 mb-1">Tokens</label><input id="inpMaxTokens" type="number" value="2048" min="64" max="131072" class="bg-surface-200 border border-surface-400 rounded-lg px-3 py-2 text-sm w-24 focus:outline-none focus:ring-2 focus:ring-cyan-500"></div>
       <div><label class="block text-xs text-gray-400 mb-1">Temp</label><input id="inpTemp" type="number" value="0.7" min="0" max="2" step="0.1" class="bg-surface-200 border border-surface-400 rounded-lg px-3 py-2 text-sm w-16 focus:outline-none focus:ring-2 focus:ring-cyan-500"></div>
       <button id="btnRun" onclick="runBenchmark()" disabled class="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-lg px-5 py-2 text-sm transition-colors">Run</button>
+      <button id="btnJudge" onclick="showJudgeModal()" class="bg-surface-200 border border-surface-400 hover:bg-surface-300 text-gray-300 rounded-lg px-4 py-2 text-sm transition-colors">⚙ Judge</button>
     </div>
     <!-- Chain-run row -->
     <div class="flex flex-wrap gap-3 items-end mt-3 pt-3 border-t border-surface-300">
@@ -138,6 +139,12 @@ canvas[id^="chart"]{width:100%!important;height:220px!important;max-height:220px
         <button type="button" onclick="addPresetStep()" class="mt-2 text-xs text-cyan-400 hover:text-cyan-300">+ Add step</button>
       </div>
       <div><label class="block text-xs text-gray-400 mb-1">Description</label><input id="presetDesc" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500" placeholder="What this preset tests"></div>
+      <div class="grid grid-cols-2 gap-3">
+        <div><label class="block text-xs text-gray-400 mb-1">Grader</label><select id="presetGrader" onchange="updatePresetGraderHints()" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500"><option value="">none</option><option value="answer">answer</option><option value="contains">contains</option><option value="json">json</option><option value="length">length</option><option value="code">code</option><option value="chrf">chrf (translation)</option><option value="refusal">refusal</option><option value="judge">judge (LLM)</option></select></div>
+        <div><label class="block text-xs text-gray-400 mb-1">Expected Answer</label><input id="presetExpected" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500" placeholder="expected answer, e.g. 9"></div>
+      </div>
+      <div><label class="block text-xs text-gray-400 mb-1">Rubric</label><input id="presetRubric" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500" placeholder="min=1500 or max=500"></div>
+      <div><label class="block text-xs text-gray-400 mb-1">Test Cases (JSON) <span class="text-gray-600">(code grader only)</span></label><textarea id="presetTestCases" rows="3" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-cyan-500" placeholder='[{"call": "is_palindrome(&#39;Abba&#39;)", "expected": "True", "match": "exact"}]'></textarea></div>
     </div>
     <div class="flex justify-end gap-2 mt-5">
       <button onclick="closeModal('presetModal')" class="px-4 py-2 text-sm text-gray-400 hover:text-gray-200 rounded-lg">Cancel</button>
@@ -170,6 +177,24 @@ canvas[id^="chart"]{width:100%!important;height:220px!important;max-height:220px
   </div>
 </div>
 
+<!-- Judge (LLM-as-judge) config modal -->
+<div id="judgeModal" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center">
+  <div class="bg-surface-200 border border-surface-400 rounded-xl w-full max-w-md p-6 fade-in">
+    <h3 class="text-lg font-semibold mb-1">LLM-as-Judge</h3>
+    <p class="text-xs text-gray-500 mb-4">Used to grade presets whose grader is set to judge. Runs one extra LLM call per graded benchmark.</p>
+    <div class="space-y-3">
+      <div><label class="block text-xs text-gray-400 mb-1">Endpoint</label><select id="judgeEndpoint" onchange="loadJudgeModels()" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500"></select></div>
+      <div><label class="block text-xs text-gray-400 mb-1">Model</label><select id="judgeModel" class="w-full bg-surface border border-surface-400 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500"></select></div>
+    </div>
+    <div id="judgeTestResult" class="hidden mt-3 bg-surface border border-surface-400 rounded-lg p-3 text-xs"></div>
+    <div class="flex justify-end gap-2 mt-5">
+      <button onclick="disableJudge()" class="px-4 py-2 text-sm text-red-400 hover:text-red-300 rounded-lg">Disable</button>
+      <button id="btnTestJudge" onclick="testJudge()" class="px-4 py-2 text-sm bg-surface-300 hover:bg-surface-400 text-gray-200 rounded-lg">Test</button>
+      <button onclick="saveJudge()" class="px-4 py-2 text-sm bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg font-medium">Save</button>
+    </div>
+  </div>
+</div>
+
 <!-- Detail modal -->
 <div id="detailModal" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
   <div class="bg-surface-200 border border-surface-400 rounded-xl w-full max-w-3xl max-h-[90vh] flex flex-col fade-in">
@@ -178,7 +203,8 @@ canvas[id^="chart"]{width:100%!important;height:220px!important;max-height:220px
       <button onclick="closeModal('detailModal')" class="text-gray-500 hover:text-gray-300 text-xl">&times;</button>
     </div>
     <div class="p-4 overflow-y-auto">
-      <div id="detailStats" class="grid grid-cols-5 gap-3 mb-4"></div>
+      <div id="detailStats" class="grid grid-cols-3 md:grid-cols-6 gap-3 mb-4"></div>
+      <div id="detailQuality" class="hidden bg-surface rounded-lg p-3 mb-3"></div>
       <div id="detailSteps" class="hidden space-y-3 mb-3"></div>
       <div class="bg-surface rounded-lg p-3 mb-3"><h4 class="text-xs font-semibold text-gray-400 uppercase mb-1">Prompt</h4><p id="detailPrompt" class="text-sm text-gray-300 whitespace-pre-wrap"></p></div>
       <div class="bg-surface rounded-lg p-3"><h4 class="text-xs font-semibold text-gray-400 uppercase mb-1">Response</h4><div id="detailResponse" class="text-sm text-gray-200 whitespace-pre-wrap leading-relaxed"></div></div>
@@ -219,6 +245,6 @@ canvas[id^="chart"]{width:100%!important;height:220px!important;max-height:220px
   });
 })();
 </script>
-<script src="/static/app.js?v=7"></script>
+<script src="/static/app.js?v=15"></script>
 </body>
 </html>

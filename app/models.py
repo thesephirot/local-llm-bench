@@ -25,6 +25,10 @@ class PromptPreset:
     prompt: str = ""
     description: str = ""
     steps: list[str] = field(default_factory=list)
+    grader: str = ""  # ''/none = ungraded; answer, contains, json, length, code, refusal
+    expected_answer: str = ""  # expected answer / keywords for the answer/contains graders
+    rubric: str = ""  # free-form grader config, e.g. "min=1500" for the length grader
+    test_cases: list = field(default_factory=list)  # reserved for Phase 3 code execution
 
 
 @dataclass
@@ -67,6 +71,11 @@ class BenchmarkResult:
     status_code: int | None = None
     tokens_estimated: bool = False  # True when token counts fell back to char/4 estimate
     steps: list[dict] = field(default_factory=list)  # per-step {prompt, response, prompt_tokens, completion_tokens, total_time_ms}
+    quality_score: float | None = None  # None = ungraded; NULL in DB so AVG() skips it
+    quality_max: float = 1.0
+    quality_detail: dict | None = None  # decoded grader detail (JSON string in the DB)
+    grader_type: str = ""  # '' when ungraded
+    judge_model: str = ""  # reserved for Phase 2 LLM-as-judge
 
 
 @dataclass
